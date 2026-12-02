@@ -14,6 +14,13 @@ class RuntimeDatabase:
             engine=self.library_repository.engine,
         )
 
+    def close(self) -> None:
+        close_legacy_adapter = getattr(self.legacy_adapter, "close", None)
+        if callable(close_legacy_adapter):
+            close_legacy_adapter()
+        else:
+            self.library_repository.close()
+
     def create_playlist(self, user_id: int, name: str) -> bool:
         return self.library_repository.create_playlist(user_id, name)
 

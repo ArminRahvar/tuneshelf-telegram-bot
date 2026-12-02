@@ -5,6 +5,9 @@ import uuid
 from pathlib import Path
 from unittest.mock import patch
 
+from sqlalchemy import select
+
+from app.database.models import ArchiveAsset, CatalogTrack, LibraryEntry
 from database import Database
 from postgres_database import PostgresDatabase
 
@@ -346,6 +349,25 @@ class NormalizedLibraryContractAssertions:
         self.assertFalse(added_to_playlist)
         self.assertIsNone(repository.get_track(owner_id, track_id)["playlist_id"])
         self.assertIsNone(repository.get_track(other_user_id, track_id))
+        self.assertEqual(
+            [track["id"] for track in repository.list_library(owner_id)],
+            [track_id],
+        )
+        self.assertEqual(
+            [
+                track["id"]
+                for track in repository.search_tracks(
+                    owner_id,
+                    "Independent",
+                    10,
+                )
+            ],
+            [track_id],
+        )
+        self.assertEqual(
+            repository.search_tracks(other_user_id, "Independent", 10),
+            [],
+        )
 
         self.assertTrue(
             repository.add_track_to_collection(owner_id, track_id, playlist_id)
@@ -359,6 +381,65 @@ class NormalizedLibraryContractAssertions:
         self.assertEqual(repository.list_tracks_by_id(owner_id, playlist_id), [])
         self.assertIsNotNone(repository.get_track(owner_id, track_id))
 
+    def assert_archive_assets_outlive_owner_membership(self, repository) -> None:
+        user_id = 6301
+        self.assertTrue(repository.create_playlist(user_id, "Archive lifecycle"))
+        playlist_id = repository.list_playlists(user_id)[0]["id"]
+        track_id, added, _ = repository.add_audio_to_library(
+            user_id,
+            -1006301,
+            1,
+            "Shared archive lifecycle",
+            "Archive artist",
+            "audio",
+            "archive-lifecycle-file",
+            playlist_id=playlist_id,
+        )
+        self.assertTrue(added)
+        with repository.engine.begin() as connection:
+            connection.execute(
+                ArchiveAsset.__table__.insert().values(
+                    track_id=track_id,
+                    archive_chat_id=-1006302,
+                    archive_message_id=9021,
+                    telegram_file_unique_id="archive-lifecycle-file",
+                    media_type="audio",
+                )
+            )
+        self.assertTrue(repository.delete_playlist_by_id(user_id, playlist_id))
+        self.assertIsNotNone(repository.get_track(user_id, track_id))
+
+        with repository.engine.begin() as connection:
+            connection.execute(
+                LibraryEntry.__table__.delete().where(
+                    LibraryEntry.user_id == user_id,
+                    LibraryEntry.track_id == track_id,
+                )
+            )
+        with repository.engine.connect() as connection:
+            asset = connection.execute(
+                select(ArchiveAsset.__table__).where(
+                    ArchiveAsset.archive_chat_id == -1006302,
+                    ArchiveAsset.archive_message_id == 9021,
+                )
+            ).mappings().one()
+        self.assertEqual(asset["track_id"], track_id)
+
+        with repository.engine.begin() as connection:
+            connection.execute(
+                CatalogTrack.__table__.delete().where(
+                    CatalogTrack.id == track_id
+                )
+            )
+        with repository.engine.connect() as connection:
+            asset = connection.execute(
+                select(ArchiveAsset.__table__).where(
+                    ArchiveAsset.archive_chat_id == -1006302,
+                    ArchiveAsset.archive_message_id == 9021,
+                )
+            ).mappings().one()
+        self.assertIsNone(asset["track_id"])
+
 
 class SQLiteRepositoryParityTests(
     unittest.TestCase,
@@ -370,6 +451,9 @@ class SQLiteRepositoryParityTests(
             repository = Database(Path(directory) / "parity.sqlite3")
             self.assert_repository_contract(repository)
             self.assert_normalized_library_contract(repository.library_repository)
+            self.assert_archive_assets_outlive_owner_membership(
+                repository.library_repository
+            )
             repository.library_repository.close()
 
 
@@ -420,6 +504,9 @@ class PostgreSQLRepositoryParityTests(
             repository = PostgresDatabase(self.database_url)
             self.assert_repository_contract(repository)
             self.assert_normalized_library_contract(repository.library_repository)
+            self.assert_archive_assets_outlive_owner_membership(
+                repository.library_repository
+            )
             repository.library_repository.close()
 
 

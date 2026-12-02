@@ -60,9 +60,12 @@ the bot switches library operations to them. Legacy tables are kept intact.
 This startup import does not transfer data between a SQLite database and a
 different PostgreSQL database.
 
-Setting `DATABASE_URL` switches backends; existing SQLite data is not copied
-automatically. Use the explicit backfill procedure below to transfer data to a
-different backend, and keep a verified backup.
+The current runtime supports SQLite by default and PostgreSQL when
+`DATABASE_URL` is explicitly configured. Production remains on its current
+SQLite configuration; PostgreSQL support and rehearsal do not constitute a
+production cutover. Setting `DATABASE_URL` switches backends; existing SQLite
+data is not copied automatically. Use the explicit backfill procedure below to
+transfer data to a different backend, and keep a verified backup.
 
 To apply the normalized schema without starting the bot, set `DATABASE_URL`
 to the target database and run:
@@ -83,28 +86,101 @@ DATABASE_URL='sqlite:////absolute/path/to/playlist_bot.sqlite3' python3 -m app.d
 
 The inventory reports counts and integrity/conflict totals only; it does not print track metadata or user IDs.
 
-The backfill reads `LEGACY_DATABASE_URL` in a read-only transaction and writes
-to the database in `DATABASE_URL`. First create/upgrade the target schema, then
-run a dry-run (the default) with a stable, non-secret source label:
+The migration reads `LEGACY_DATABASE_URL` in read-only mode and writes to
+`DATABASE_URL`. Use a verified SQLite snapshot as the source; the original
+database is never modified. The PostgreSQL target must be an empty,
+separately-created database at Alembic head. First upgrade the target, then run
+a dry-run with a stable, non-secret source label:
 
 ```sh
-LEGACY_DATABASE_URL='sqlite:////absolute/path/to/playlist_bot.sqlite3' \
-DATABASE_URL='sqlite:////absolute/path/to/playlist_bot.sqlite3' \
+DATABASE_URL='postgresql://playlist_bot:password@localhost:5432/playlist_bot_migration' \
+alembic upgrade head
+
+LEGACY_DATABASE_URL='sqlite:////absolute/path/to/verified-snapshot.sqlite3' \
+DATABASE_URL='postgresql://playlist_bot:password@localhost:5432/playlist_bot_migration' \
 python3 -m app.database.legacy_backfill --source-key my-library-2026
 ```
 
-Review the aggregate report and ensure you have a verified backup before
-repeating the command with `--apply`. Use a separate target URL to transfer
-between backends, for example from SQLite to PostgreSQL. The importer creates
-one catalog track per legacy track row (no heuristic merging), preserves
-playlist order, personal annotations, tags, preferences, metadata-only tracks,
-and source Telegram references, and records stable ID mappings. It does not
-import transient `pending_tracks` or `user_states`. A successful import is
-idempotent for the same source snapshot and source key; changing that source
-later under the same key is rejected for review. Apply is one target
-transaction and any conflict rolls back the full import. The dry-run validates
-the source and target schema without writing either database; target data
-conflicts are surfaced during apply and rolled back.
+Review the full table/count report. The importer copies normalized records with
+their IDs, maps legacy-only records into the normalized model, and preserves
+existing lineage and mappings. It also carries pending submissions to
+`pending_track_submissions`, copies interaction state verbatim to
+`user_interaction_states`, preserves archive assets and Telegram references,
+and retains download-job status without requeueing failed jobs.
+
+After review, apply the same command with `--apply`; then verify it:
+
+```sh
+LEGACY_DATABASE_URL='sqlite:////absolute/path/to/verified-snapshot.sqlite3' \
+DATABASE_URL='postgresql://playlist_bot:password@localhost:5432/playlist_bot_migration' \
+python3 -m app.database.legacy_backfill --source-key my-library-2026 --apply
+
+LEGACY_DATABASE_URL='sqlite:////absolute/path/to/verified-snapshot.sqlite3' \
+DATABASE_URL='postgresql://playlist_bot:password@localhost:5432/playlist_bot_migration' \
+python3 -m app.database.legacy_backfill --source-key my-library-2026 --verify
+```
+
+Apply is transactional and idempotent for the same source fingerprint and
+source key; changing the snapshot under that key is rejected. Target conflicts
+fail rather than overwrite existing application data. The dry-run validates
+source relationships and target readiness without writing either database.
+This procedure prepares and verifies a separate target; it does not switch bot
+traffic or perform production cutover.
+
+For the Phase 3 rehearsal workflow, first make a protected online backup of the
+confirmed SQLite source. Do not copy the live database with a filesystem copy
+or use the original file as the importer source. The tool writes a new backup
+and a fingerprint manifest under `~/.local/state/tuneshelf/rehearsals/` by
+default; files are mode `0600`, and the directory must be private:
+
+```sh
+python3 -m app.database.rehearsal backup \
+  --source /absolute/path/to/playlist_bot.sqlite3
+python3 -m app.database.rehearsal verify-backup \
+  --backup /secure/rehearsal/<backup>.sqlite3
+python3 -m app.database.rehearsal restore-check \
+  --backup /secure/rehearsal/<backup>.sqlite3 \
+  --destination /secure/rehearsal/restore-check.sqlite3
+```
+
+For rehearsal only, create a local disposable PostgreSQL database whose name
+starts with `tuneshelf_phase3_`, upgrade it to Alembic head, and set
+`MIGRATION_TEST_POSTGRES_URL` to that local database URL. The rehearsal tool
+rejects remote targets and target URLs containing passwords:
+
+```sh
+createdb tuneshelf_phase3_rehearsal
+DATABASE_URL='postgresql://<local-role>@/tuneshelf_phase3_rehearsal' \
+  alembic upgrade head
+DATABASE_URL='postgresql://<local-role>@/tuneshelf_phase3_rehearsal' \
+  python3 -m app.database.healthcheck
+export MIGRATION_TEST_POSTGRES_URL='postgresql://<local-role>@/tuneshelf_phase3_rehearsal'
+
+python3 -m app.database.rehearsal migrate \
+  --backup /secure/rehearsal/<backup>.sqlite3 \
+  --source-key rehearsal-2026-11 --operation dry-run
+python3 -m app.database.rehearsal migrate \
+  --backup /secure/rehearsal/<backup>.sqlite3 \
+  --source-key rehearsal-2026-11 --operation apply
+python3 -m app.database.rehearsal migrate \
+  --backup /secure/rehearsal/<backup>.sqlite3 \
+  --source-key rehearsal-2026-11 --operation verify
+```
+
+The migration command creates mode-`0600` JSON and text reconciliation reports
+beside the backup. It does not configure production runtime or contact Telegram.
+See [docs/DATABASE.md](docs/DATABASE.md) for retention, restore, failure
+recovery, and the cutover-readiness checklist. Automated PostgreSQL backups,
+retention file handling, and health-check utilities are implemented. Scheduling,
+secret injection, off-host storage, and monitoring are operator configuration
+and have not been enabled here. For a PostgreSQL backup:
+
+```sh
+DATABASE_URL='postgresql://<local-role>@/tuneshelf_phase3_rehearsal' \
+  python3 -m app.database.postgres_backup --retention-days 30
+```
+
+No production cutover or post-cutover rollback has been rehearsed.
 
 MusicBrainz audio metadata enrichment is optional. Configure a contact email for its User-Agent:
 

@@ -54,14 +54,6 @@ def backfill_legacy_library(database_url: str) -> None:
                 if "metadata_only_tracks" in tables
                 else 0
             )
-            normalized_library_count = sum(
-                int(
-                    connection.execute(
-                        text(f"SELECT COUNT(*) FROM {table_name}")
-                    ).scalar_one()
-                )
-                for table_name in ("library_entries", "user_playlists")
-            )
         if track_count == 0 and metadata_count == 0:
             return
 
@@ -72,7 +64,7 @@ def backfill_legacy_library(database_url: str) -> None:
             database_url,
             RUNTIME_BACKFILL_SOURCE_KEY,
             apply=True,
-            merge_existing=normalized_library_count > 0,
+            merge_existing=True,
         )
     finally:
         engine.dispose()

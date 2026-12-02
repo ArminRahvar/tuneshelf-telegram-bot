@@ -441,6 +441,7 @@ class LegacyBackfillTests(unittest.TestCase):
             self.target_url,
             "archive-linking",
             apply=True,
+            merge_existing=True,
         )
 
         engine = self._target_engine()
@@ -482,7 +483,7 @@ class LegacyBackfillTests(unittest.TestCase):
         finally:
             engine.dispose()
 
-        with self.assertRaises(IntegrityError):
+        with self.assertRaisesRegex(ValueError, "target must be empty"):
             run_legacy_backfill(
                 self.source_url,
                 self.target_url,

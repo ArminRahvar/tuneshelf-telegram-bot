@@ -123,28 +123,60 @@ read-only inventory of legacy table counts and ownership/duplicate anomalies.
 It emits aggregate counts only, requires an existing SQLite source file, and
 does not create tables or modify the source database.
 
-`python -m app.database.legacy_backfill --source-key <stable-label>` remains
-the reviewed transfer tool for an independent legacy source. It reads a
-SQLite or PostgreSQL legacy source in a read-only transaction and writes only
-when explicitly passed `--apply`. The target must already be at Alembic head.
-The default dry-run validates source ownership and target schema and reports
-counts without writing either database. Apply records a source fingerprint and
-old-to-new mappings and runs the import and integrity checks inside one target
-transaction. Repeating an unchanged source with the same key is a no-op; a
-changed source under that key is rejected. Target conflicts abort and roll
-back the whole import.
+`python -m app.database.legacy_backfill --source-key <stable-label>` is the
+reviewed complete-snapshot transfer tool. It snapshots every supported legacy
+and normalized table, includes the source columns and rows in a stable
+fingerprint, and opens SQLite sources in read-only URI mode. Unknown source
+tables and foreign-key or ownership violations stop preflight rather than being
+silently skipped. Use a verified SQLite backup as the source and leave the
+original file untouched.
 
-The initial policy intentionally creates one catalog track for each legacy
-track row and a separate catalog track for each metadata-only row. It does not
-deduplicate by title or file ID. Playlist order follows ascending legacy track
-ID. It preserves playlists, library membership, ratings, notes, tags, all
-known Telegram source references (including availability, file identifiers,
-MIME type, and filename), metadata-only provider details, and delivery
-preferences. References remain source references and do not become shared
-archive assets. Transient `pending_tracks` and `user_states` are not imported.
-The inventory and dry-run do not guarantee that the target has no conflicting
-data; the apply transaction is authoritative and rolls back on any uniqueness
-or annotation conflict.
+The PostgreSQL target must first be upgraded to Alembic head and must be empty
+of application data. Dry-run validates the source graph, mappings, supported
+columns, target schema, and target readiness without writing. Apply imports
+normalized tables with their existing IDs, maps legacy-only data, and verifies
+the entire snapshot in a single target transaction. Conflicting normalized
+records, ambiguous legacy-to-normalized source references, or existing target
+rows are rejected. A database-wide advisory lock serializes PostgreSQL
+migration attempts, including attempts with different source keys.
+The fingerprint and source-key record make retries safe; the same completed
+source is verified and treated as a no-op, while changed data under that key
+is rejected.
+
+Legacy pending rows are copied field-for-field into
+`pending_track_submissions`; legacy `user_states` rows are copied verbatim into
+`user_interaction_states`. These distinct names avoid collisions with the
+legacy compatibility tables created by the PostgreSQL adapter. Existing
+normalized pending/state rows are also copied and conflicts between duplicate
+representations are surfaced. Download jobs, including failed status and
+attempt/error data, are copied as-is and are never automatically requeued.
+Normalized catalog/library rows without legacy mappings, playlist positions,
+personal metadata/ratings/notes/tags, archive assets, source references,
+preferences, and existing `legacy_import_sources`/`legacy_import_maps` are
+preserved. Archive asset legacy IDs receive explicit mappings.
+
+The CLI operations are:
+
+```sh
+DATABASE_URL='postgresql://<user>:<password>@<host>:5432/<empty-test-db>' \
+  alembic upgrade head
+
+LEGACY_DATABASE_URL='sqlite:////absolute/path/to/verified-snapshot.sqlite3' \
+DATABASE_URL='postgresql://<user>:<password>@<host>:5432/<empty-test-db>' \
+  python -m app.database.legacy_backfill --source-key <stable-label>
+
+LEGACY_DATABASE_URL='sqlite:////absolute/path/to/verified-snapshot.sqlite3' \
+DATABASE_URL='postgresql://<user>:<password>@<host>:5432/<empty-test-db>' \
+  python -m app.database.legacy_backfill --source-key <stable-label> --apply
+
+LEGACY_DATABASE_URL='sqlite:////absolute/path/to/verified-snapshot.sqlite3' \
+DATABASE_URL='postgresql://<user>:<password>@<host>:5432/<empty-test-db>' \
+  python -m app.database.legacy_backfill --source-key <stable-label> --verify
+```
+
+The command only prepares and verifies a separate target. It does not change
+the original SQLite database, switch runtime configuration, or perform
+production cutover.
 
 ## Migration-safe path
 
@@ -155,18 +187,15 @@ auditable operation:
 1. Take a verified backup and record source backend/schema version.
 2. Create and test the new versioned schema on an empty database. The additive
    schema foundation is now in place.
-3. Inventory legacy rows using counts and relationship checks, without
-   exporting media or credentials. Both a read-only preflight and a
-   dry-run-by-default backfill command are available.
-4. Backfill users and playlists, then map legacy track rows to catalog tracks,
-   user-library memberships, personal annotations, and playlist memberships.
-   The initial SQLite/PostgreSQL importer uses explicit apply, stable mappings,
-   source fingerprints, and transaction rollback.
+3. Inventory the verified SQLite snapshot using counts and relationship
+   checks, without exporting media or credentials.
+4. Apply the full-snapshot importer to an empty disposable PostgreSQL target;
+   verify normalized and legacy data, pending interactions, jobs, archive
+   records, and migration lineage before considering cutover.
 5. Preserve source Telegram references as source references. Do not treat them
    as shared archive assets until a real archive copy exists.
-6. Preserve legacy IDs when practical or keep an explicit old-to-new ID mapping
-   for callbacks and references during cutover. The importer records mappings
-   for playlists, playable tracks, and metadata-only tracks.
+6. Preserve normalized IDs and record explicit legacy mappings for playlists,
+   playable tracks, metadata-only tracks, tags, and legacy archive assets.
 7. Avoid heuristic merging in the first migration. Exact duplicate evidence
    (such as the same source message) may be handled deterministically; uncertain
    title/artist matches should remain separate pending a reviewed deduplication
@@ -176,15 +205,168 @@ auditable operation:
    select one conflicting value.
 9. Run post-migration checks for row counts, foreign keys, ownership,
    references, annotations, and playlist ordering.
-10. Keep the legacy schema/data available after cutover validation. Startup
-    applies versioned schema migrations, copies archive references, then
-    performs a fingerprinted in-place personal-library import before switching
-    runtime library operations. Transfers between different database URLs
-    still require an explicit, reviewed backfill.
+10. Keep the original SQLite database and verified backup unchanged after
+    migration validation. Production cutover and retirement of SQLite runtime
+    support require separate approval.
 
 Switching `DATABASE_URL` still only selects a backend; it does not copy data.
 SQLite-to-PostgreSQL transfer uses the explicit backfill command and remains
 separate from bot startup and schema migration.
+
+## Phase 3 backup and rehearsal runbook
+
+The rehearsal CLI uses SQLite's online backup API. It opens the specified
+source read-only, writes a new backup with mode `0600` into a directory owned by
+the current user and inaccessible to group/other, then compares inventories,
+row counts, and full schema/data fingerprints. The backup must pass
+`PRAGMA integrity_check` and `PRAGMA foreign_key_check`. A changed source
+fingerprint during capture, an unsupported source schema, or any mismatch stops
+the workflow. The SQLite source is never used as the import source; only the
+verified copy is.
+
+Do not place backups or reports in the repository. The default destination is
+`~/.local/state/tuneshelf/rehearsals/`. Keep that directory on encrypted durable
+storage with access limited to the database operators. Backup and report
+creation is non-overwriting; a failed/partial backup is left with a `.partial`
+suffix for investigation and must not be used for migration.
+
+Create and verify a backup, substituting the confirmed absolute SQLite path:
+
+```sh
+python3 -m app.database.rehearsal backup \
+  --source /absolute/path/to/playlist_bot.sqlite3
+
+python3 -m app.database.rehearsal verify-backup \
+  --backup /home/<operator>/.local/state/tuneshelf/rehearsals/<backup>.sqlite3
+```
+
+The backup command produces a JSON manifest next to the SQLite file. Later
+verification compares the backup's full fingerprint and inventory to this
+manifest as well as running both SQLite integrity pragmas. Keep the backup and
+manifest together. The manifest contains schema/table metadata, counts, and
+fingerprints, not row contents.
+
+Test restoration to a new, non-existing path. This creates a separate copy and
+leaves it in place for inspection; it never replaces the backup or source:
+
+```sh
+python3 -m app.database.rehearsal restore-check \
+  --backup /secure/rehearsal/<backup>.sqlite3 \
+  --destination /secure/rehearsal/restore-check.sqlite3
+python3 -m app.database.rehearsal verify-backup \
+  --backup /secure/rehearsal/restore-check.sqlite3
+```
+
+Use only a local, disposable PostgreSQL database whose name begins
+`tuneshelf_phase3_`. The rehearsal command rejects remote hosts, password-bearing
+URLs, and differently named databases. Apply the Alembic schema before import:
+
+```sh
+createdb tuneshelf_phase3_rehearsal
+DATABASE_URL='postgresql://<local-role>@/tuneshelf_phase3_rehearsal' \
+  alembic upgrade head
+DATABASE_URL='postgresql://<local-role>@/tuneshelf_phase3_rehearsal' \
+  python3 -m app.database.healthcheck
+```
+
+Point `MIGRATION_TEST_POSTGRES_URL` only at that disposable target. The source
+key is a stable non-secret label; reports default to the backup directory and
+are written as mode-`0600` JSON and text files:
+
+```sh
+export MIGRATION_TEST_POSTGRES_URL='postgresql://<local-role>@/tuneshelf_phase3_rehearsal'
+python3 -m app.database.rehearsal migrate \
+  --backup /secure/rehearsal/<backup>.sqlite3 \
+  --source-key rehearsal-2026-11 --operation dry-run
+python3 -m app.database.rehearsal migrate \
+  --backup /secure/rehearsal/<backup>.sqlite3 \
+  --source-key rehearsal-2026-11 --operation apply
+python3 -m app.database.rehearsal migrate \
+  --backup /secure/rehearsal/<backup>.sqlite3 \
+  --source-key rehearsal-2026-11 --operation verify
+```
+
+The target import runs in one transaction. A failed operation rolls back all
+imported rows and can be restarted with the same backup and source key. Repeated
+apply is idempotent and verifies the completed import. A non-empty/conflicting
+target is rejected; do not merge or overwrite it as a recovery shortcut. Create
+a fresh disposable target after reviewing the conflict. Unknown tables,
+foreign-key violations, invalid ownership, and source/target mismatches stop
+preflight or reconciliation.
+
+Operational recovery boundaries:
+
+1. If PostgreSQL is unavailable before rehearsal apply, no target rows are
+   imported; restore availability and rerun from the verified backup.
+2. If PostgreSQL becomes unavailable or an exception occurs during apply, the
+   PostgreSQL transaction rolls back. The SQLite source and backup remain
+   unchanged. Restart using the same backup/source key after confirming target
+   health.
+3. If an apply is interrupted after commit but before the operator sees the
+   result, `--verify` determines whether the source key was fully committed;
+   repeating `--apply` is idempotent.
+4. Restore only to a new path and verify its integrity/fingerprint before
+   changing any application configuration. Keep the original file untouched.
+5. Before production PostgreSQL accepts writes, returning to the SQLite
+   runtime may be possible because SQLite remains authoritative. After
+   PostgreSQL accepts production writes, the old SQLite file is stale; a
+   rollback must first reconcile/preserve those writes. This project has not
+   rehearsed a post-cutover rollback and must not claim it is lossless.
+
+`python3 -m app.database.postgres_backup` creates a PostgreSQL custom-format
+`pg_dump`, checks that `pg_restore --list` can read it, stores it with mode
+`0600`, and prunes only expired files matching its own generated filename
+pattern. The default retention is 30 days; configure backup storage on
+encrypted, durable, access-controlled storage. When `DATABASE_URL` contains a
+password, the command writes a temporary mode-`0600` `PGPASSFILE` and removes it
+after `pg_dump` and verification. It never prints the URL or server output.
+`pg_restore --list` validates the archive format but is not a restore test;
+restore to a newly created disposable database and compare table inventories
+and counts before trusting the procedure:
+
+```sh
+DATABASE_URL='postgresql://<local-role>@/tuneshelf_phase3_rehearsal' \
+  python3 -m app.database.postgres_backup --retention-days 30
+createdb tuneshelf_phase3_restorecheck
+pg_restore --exit-on-error --no-owner --no-acl \
+  --dbname='postgresql://<local-role>@/tuneshelf_phase3_restorecheck' \
+  /secure/postgres-backups/<generated-backup>.dump
+```
+
+Schedule the backup command daily using a protected system service or scheduler
+that injects `DATABASE_URL` from an approved secret manager. Do not put a
+password-bearing URL in a crontab, service command line, or repository file.
+Scheduling is not installed by this repository; operators must verify that the
+job runs, alert on failures, monitor free space, and periodically execute a
+full restore drill. Keep at least 30 days unless the service's approved
+retention policy specifies otherwise. The retention command deletes only
+old, generated TuneShelf dump files within the configured backup directory.
+
+`python3 -m app.database.healthcheck` checks connectivity and the current
+Alembic revision without printing a URL. PostgreSQL engines enable
+`pool_pre_ping`; database failures are logged as structured event/backend/error
+type fields without SQL parameters or connection strings. This does not replace
+operator monitoring. Automated PostgreSQL backup scheduling, off-host storage,
+restore alarms, and deployment monitoring are not configured in this
+repository and remain operator responsibilities.
+
+### Phase 3 cutover-readiness checklist
+
+| Check | Status | Evidence / remaining work |
+| --- | --- | --- |
+| Confirmed-source online SQLite backup | PASS | Source/backup fingerprint and table inventories matched; original file hash unchanged. |
+| Backup integrity and foreign keys | PASS | `integrity_check=ok`; zero FK violations. |
+| Restore verification | PASS | SQLite restore matched its backup fingerprint/inventory; PostgreSQL dump restored into a separate database with all 24 public-table counts matching. |
+| Full migration to disposable PostgreSQL | PASS | Alembic head, transactional apply, record-level importer verification, and repeat verify/apply succeeded. |
+| Pending state, download jobs, archive records | PASS | Fixture integration tests cover pending rows, state, failed/completed jobs, archive assets and source references. |
+| PostgreSQL repository/runtime compatibility | PASS | Local disposable PostgreSQL tests cover owner isolation, playlists, metadata/tags, archive lifecycle, pending/state, jobs, and bot startup/shutdown with Telegram mocked. |
+| Interrupted migration and conflict recovery | PASS | Injected mid-transaction failure rolled back; restart completed. Conflicting target rows were rejected without overwrite. |
+| Playlist reorder workflow | NOT VERIFIED | No reorder operation exists in the current repository. |
+| Production PostgreSQL configuration/credentials | NOT VERIFIED | `.env` and production secrets were intentionally not read. |
+| PostgreSQL backup generation and retention behavior | PASS | `pg_dump`/`pg_restore --list`, mode `0600`, and bounded 30-day filename-scoped retention implemented and tested. |
+| Scheduled PostgreSQL backups and alerting | NOT VERIFIED | No scheduler, secret injection, or alerting is configured in this repository. |
+| Production monitoring and alerting | NOT VERIFIED | Only sanitized structured database events and an executable healthcheck exist. |
+| Production cutover and post-cutover rollback | NOT VERIFIED | Explicitly out of scope; production remains on the existing SQLite source. |
 
 ## Required migration tests
 
@@ -193,7 +375,11 @@ separate from bot startup and schema migration.
 - Automatic in-place backfill of legacy library rows, preserving playlist
   memberships, source references, annotations, and repeat-startup idempotency.
 - Upgrade from representative earlier SQLite versions, including version 1.
-- Idempotency and recovery behavior for interrupted migrations.
+- Idempotency and recovery behavior for interrupted migrations on disposable
+  PostgreSQL.
+- Full source-to-target reconciliation including normalized-only records,
+  pending submissions, transient states, archive assets, Telegram references,
+  failed/completed download jobs, and historical import lineage.
 - Preservation of playlists, tracks, source references, metadata, ratings,
   notes, tags, settings, and metadata-only records.
 - Ownership isolation and rejection of cross-user playlist/library membership.

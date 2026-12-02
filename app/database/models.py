@@ -38,6 +38,54 @@ class User(Base):
     )
 
 
+class PendingTrack(Base):
+    __tablename__ = "pending_track_submissions"
+    __table_args__ = (
+        CheckConstraint(
+            "source_message_id > 0",
+            name="ck_pending_track_source_message_id",
+        ),
+        CheckConstraint(
+            "duration_seconds IS NULL OR duration_seconds >= 0",
+            name="ck_pending_track_duration",
+        ),
+        CheckConstraint(
+            "release_year IS NULL OR release_year BETWEEN 1000 AND 9999",
+            name="ck_pending_track_release_year",
+        ),
+    )
+
+    user_id: Mapped[int] = mapped_column(
+        ID_TYPE,
+        ForeignKey("users.telegram_user_id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    source_chat_id: Mapped[int] = mapped_column(ID_TYPE, primary_key=True)
+    source_message_id: Mapped[int] = mapped_column(ID_TYPE, primary_key=True)
+    title: Mapped[str] = mapped_column(Text, nullable=False)
+    performer: Mapped[str | None] = mapped_column(Text)
+    media_type: Mapped[str] = mapped_column(Text, nullable=False)
+    file_unique_id: Mapped[str | None] = mapped_column(Text)
+    release_title: Mapped[str | None] = mapped_column(Text)
+    musicbrainz_recording_id: Mapped[str | None] = mapped_column(Text)
+    telegram_file_id: Mapped[str | None] = mapped_column(Text)
+    duration_seconds: Mapped[int | None] = mapped_column(Integer)
+    mime_type: Mapped[str | None] = mapped_column(Text)
+    original_filename: Mapped[str | None] = mapped_column(Text)
+    release_year: Mapped[int | None] = mapped_column(Integer)
+
+
+class UserState(Base):
+    __tablename__ = "user_interaction_states"
+
+    user_id: Mapped[int] = mapped_column(
+        ID_TYPE,
+        ForeignKey("users.telegram_user_id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    action: Mapped[str] = mapped_column(Text, nullable=False)
+
+
 class Artist(Base):
     __tablename__ = "artists"
     __table_args__ = (
@@ -200,7 +248,7 @@ class ArchiveAsset(Base):
     id: Mapped[int] = mapped_column(ID_TYPE, primary_key=True, autoincrement=True)
     track_id: Mapped[int | None] = mapped_column(
         ID_TYPE,
-        ForeignKey("catalog_tracks.id", ondelete="CASCADE"),
+        ForeignKey("catalog_tracks.id", ondelete="SET NULL"),
         nullable=True,
     )
     archive_chat_id: Mapped[int] = mapped_column(ID_TYPE, nullable=False)
@@ -564,7 +612,8 @@ class LegacyImportMap(Base):
     __tablename__ = "legacy_import_maps"
     __table_args__ = (
         CheckConstraint(
-            "entity_type IN ('playlist', 'track', 'metadata_track', 'tag')",
+            "entity_type IN ('playlist', 'track', 'metadata_track', 'tag', "
+            "'archive_asset')",
             name="ck_legacy_import_map_entity_type",
         ),
         CheckConstraint(

@@ -20,7 +20,7 @@ jobs:
       - name: Run unit tests
         run: python -m unittest discover -s tests -v
       - name: Check Python syntax
-        run: python -m py_compile bot.py database.py postgres_database.py archive.py telegram_delivery.py musicbrainz.py app/__init__.py app/database/__init__.py app/database/engine.py app/database/legacy_inventory.py app/database/legacy_backfill.py app/database/models.py migrations/env.py migrations/versions/3ac461e85b53_add_normalized_catalog_and_library_.py migrations/versions/bc917af50d62_add_legacy_import_support.py tests/test_archive.py tests/test_bot.py tests/test_database.py tests/test_legacy_inventory.py tests/test_legacy_backfill.py tests/test_models.py tests/test_musicbrainz.py tests/test_repository_parity.py
+        run: python -m py_compile bot.py database.py postgres_database.py archive.py telegram_delivery.py musicbrainz.py app/__init__.py app/database/__init__.py app/database/engine.py app/database/healthcheck.py app/database/legacy_inventory.py app/database/legacy_backfill.py app/database/postgres_backup.py app/database/rehearsal.py app/database/models.py migrations/env.py migrations/versions/3ac461e85b53_add_normalized_catalog_and_library_.py migrations/versions/bc917af50d62_add_legacy_import_support.py migrations/versions/d9e64c0a3b71_preserve_pending_state_and_archive_maps.py migrations/versions/e64b15d13f20_migrate_legacy_interaction_state.py migrations/versions/f17a9b2c4d6e_preserve_archive_assets.py tests/test_archive.py tests/test_bot.py tests/test_database.py tests/test_legacy_inventory.py tests/test_legacy_backfill.py tests/test_postgres_backup.py tests/test_rehearsal.py tests/test_runtime_state_migration.py tests/test_sqlite_postgres_migration.py tests/test_models.py tests/test_musicbrainz.py tests/test_repository_parity.py
 
   container-build:
     runs-on: ubuntu-latest
@@ -47,6 +47,7 @@ jobs:
           --health-retries 5
     env:
       TEST_POSTGRES_URL: postgresql://postgres:postgres@localhost:5432/tuneshelf_test
+      MIGRATION_TEST_POSTGRES_URL: postgresql://postgres:postgres@localhost:5432/tuneshelf_test
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -56,3 +57,5 @@ jobs:
         run: python -m pip install -r requirements.txt
       - name: Run SQLite and PostgreSQL repository parity tests
         run: python -m unittest discover -s tests -p 'test_repository_parity.py' -v
+      - name: Run full SQLite-to-PostgreSQL migration tests
+        run: python -m unittest discover -s tests -p 'test_sqlite_postgres_migration.py' -v

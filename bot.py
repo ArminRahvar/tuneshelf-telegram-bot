@@ -6,6 +6,7 @@ import re
 import threading
 import time
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -32,6 +33,25 @@ PLAYLISTS_PER_PAGE = 8
 SEARCH_RESULTS_PER_PAGE = 8
 MAX_COLLECTION_DELIVERY = 20
 COLLECTION_DELIVERY_INTERVAL = 1.1
+
+
+class StructuredLogFormatter(logging.Formatter):
+    _FIELDS = ("event", "database_backend", "exception_type", "error_code")
+
+    def format(self, record: logging.LogRecord) -> str:
+        payload: dict[str, Any] = {
+            "timestamp": datetime.fromtimestamp(
+                record.created,
+                timezone.utc,
+            ).isoformat(),
+            "level": record.levelname,
+            "logger": record.name,
+            "message": record.getMessage(),
+        }
+        for field in self._FIELDS:
+            if hasattr(record, field):
+                payload[field] = getattr(record, field)
+        return json.dumps(payload, ensure_ascii=True)
 
 
 class TelegramAPIError(Exception):
@@ -63,10 +83,10 @@ class TelegramAPI:
         try:
             with urlopen(request, timeout=40) as response:
                 result = json.loads(response.read())
-        except (HTTPError, URLError, TimeoutError) as error:
-            raise TelegramAPIError(str(error)) from error
-        except (json.JSONDecodeError, UnicodeDecodeError) as error:
-            raise TelegramAPIError("Telegram returned an invalid JSON response") from error
+        except (HTTPError, URLError, TimeoutError):
+            raise TelegramAPIError("Telegram transport failed") from None
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            raise TelegramAPIError("Telegram returned an invalid JSON response") from None
         if not isinstance(result, dict):
             raise TelegramAPIError("Telegram returned an invalid API response")
         if result.get("ok") is not True:
@@ -134,10 +154,10 @@ class TelegramAPI:
         try:
             with urlopen(request, timeout=120) as response:
                 result = json.loads(response.read())
-        except (HTTPError, URLError, TimeoutError) as error:
-            raise TelegramAPIError(str(error)) from error
-        except (json.JSONDecodeError, UnicodeDecodeError) as error:
-            raise TelegramAPIError("Telegram returned an invalid JSON response") from error
+        except (HTTPError, URLError, TimeoutError):
+            raise TelegramAPIError("Telegram transport failed") from None
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            raise TelegramAPIError("Telegram returned an invalid JSON response") from None
         if not isinstance(result, dict) or result.get("ok") is not True:
             raise TelegramAPIError(
                 result.get("description", "Telegram API request failed")
@@ -811,9 +831,11 @@ def _save_track(
                     )
             except TelegramAPIError as error:
                 LOGGER.warning(
-                    "Could not copy track %s to the shared archive: %s",
-                    track_id,
-                    error,
+                    "Shared archive copy failed",
+                    extra={
+                        "event": "telegram.archive_copy_failed",
+                        "error_code": error.error_code,
+                    },
                 )
                 archive_notice = (
                     "The track was added, but could not be copied to the shared "
@@ -836,8 +858,8 @@ def _save_track(
                 )
                 if not asset_saved:
                     LOGGER.warning(
-                        "Archived track %s was copied but not registered",
-                        track_id,
+                        "Shared archive copy could not be registered",
+                        extra={"event": "telegram.archive_registration_failed"},
                     )
                     archive_notice = (
                         "The archive copy is available, but its reference could "
@@ -847,8 +869,8 @@ def _save_track(
                     "musicbrainz_recording_id"
                 ]:
                     LOGGER.warning(
-                        "Archived track %s has no stable duplicate identifier",
-                        track_id,
+                        "Shared archive asset has no stable duplicate identifier",
+                        extra={"event": "telegram.archive_identifier_missing"},
                     )
                     archive_notice = (
                         "The archive copy is available, but no stable identifier "
@@ -913,9 +935,11 @@ def _deliver_track(
                 )
             except TelegramAPIError as retry_error:
                 LOGGER.error(
-                    "Telegram delivery retry failed for track %s: %s",
-                    track["id"],
-                    retry_error,
+                    "Telegram delivery retry failed",
+                    extra={
+                        "event": "telegram.delivery_retry_failed",
+                        "error_code": retry_error.error_code,
+                    },
                 )
                 api.send_message(
                     chat_id,
@@ -926,7 +950,13 @@ def _deliver_track(
                 user_id, reference["id"]
             )
             return True
-        LOGGER.error("Telegram could not deliver track %s: %s", track["id"], error)
+        LOGGER.error(
+            "Telegram could not deliver a saved message",
+            extra={
+                "event": "telegram.delivery_failed",
+                "error_code": error.error_code,
+            },
+        )
         if error.error_code in (400, 403):
             database.library_repository.mark_message_reference_unavailable(
                 user_id, reference["id"]
@@ -1346,7 +1376,13 @@ def handle_message(
             try:
                 match = metadata_provider.lookup_recording(title, performer)
             except MusicBrainzError as error:
-                LOGGER.warning("MusicBrainz lookup failed for %r: %s", title, error)
+                LOGGER.warning(
+                    "MusicBrainz lookup failed",
+                    extra={
+                        "event": "metadata.musicbrainz_failed",
+                        "exception_type": type(error).__name__,
+                    },
+                )
                 metadata_notice = (
                     "MusicBrainz lookup failed; the audio's original metadata will be kept."
                 )
@@ -1565,7 +1601,13 @@ def handle_message(
             try:
                 matches = metadata_search_provider.search(query, limit=5)
             except MetadataProviderError as error:
-                LOGGER.warning("YouTube Music search failed for %r: %s", query, error)
+                LOGGER.warning(
+                    "YouTube Music search failed",
+                    extra={
+                        "event": "metadata.youtube_music_failed",
+                        "exception_type": type(error).__name__,
+                    },
+                )
                 api.send_message(chat_id, f"Music search failed: {error}")
                 return
             if matches:
@@ -1633,7 +1675,13 @@ def handle_message(
         try:
             matches = metadata_search_provider.search(text, limit=5)
         except MetadataProviderError as error:
-            LOGGER.warning("YouTube Music search failed for %r: %s", text, error)
+            LOGGER.warning(
+                "YouTube Music search failed",
+                extra={
+                    "event": "metadata.youtube_music_failed",
+                    "exception_type": type(error).__name__,
+                },
+            )
             api.send_message(
                 chat_id,
                 f"Music metadata search failed: {error}. No track was added.",
@@ -2185,12 +2233,15 @@ def handle_callback(
         _show_home(api, chat_id, message_id, "That menu action is no longer available.")
 
 
-def _start_download_worker(database: Database, api: TelegramAPI) -> threading.Thread:
+def _start_download_worker(
+    database: RuntimeDatabase, api: TelegramAPI
+) -> tuple[threading.Thread, threading.Event]:
     service = DownloadService(
         database.download_repository,
         YtDlpDownloader(),
         FFmpegProcessor(),
     )
+    stop_event = threading.Event()
 
     def consume_audio(converted: Path, job: dict[str, Any]) -> None:
         track_id = job.get("track_id")
@@ -2217,12 +2268,18 @@ def _start_download_worker(database: Database, api: TelegramAPI) -> threading.Th
 
     def worker_loop() -> None:
         LOGGER.info("Download worker started")
-        while True:
+        while not stop_event.is_set():
             try:
                 service.process_next(consume_audio)
-            except Exception:
-                LOGGER.exception("Unexpected download worker failure")
-            time.sleep(5)
+            except Exception as error:
+                LOGGER.error(
+                    "Download worker operation failed",
+                    extra={
+                        "event": "download.worker_failed",
+                        "exception_type": type(error).__name__,
+                    },
+                )
+            stop_event.wait(5)
 
     worker = threading.Thread(
         target=worker_loop,
@@ -2230,7 +2287,7 @@ def _start_download_worker(database: Database, api: TelegramAPI) -> threading.Th
         daemon=True,
     )
     worker.start()
-    return worker
+    return worker, stop_event
 
 
 def run() -> None:
@@ -2243,6 +2300,20 @@ def run() -> None:
         archive_chat_id = int(archive_chat_id_value) if archive_chat_id_value else None
     except ValueError as error:
         raise RuntimeError("ARCHIVE_CHAT_ID must be an integer Telegram chat ID.") from error
+    contact_email = os.environ.get("MUSICBRAINZ_CONTACT_EMAIL", "").strip()
+    metadata_provider = (
+        MusicBrainzProvider(contact_email) if contact_email else None
+    )
+    ytmusic_enabled_value = os.environ.get("YTMUSIC_ENABLED", "true").strip().lower()
+    if ytmusic_enabled_value in {"1", "true", "yes", "on"}:
+        metadata_search_provider = YouTubeMusicProvider()
+    elif ytmusic_enabled_value in {"0", "false", "no", "off"}:
+        metadata_search_provider = None
+    else:
+        raise RuntimeError(
+            "YTMUSIC_ENABLED must be a boolean value (true/false, yes/no, or 1/0)."
+        )
+    api = TelegramAPI(token)
     database_url = os.environ.get("DATABASE_URL")
     if database_url:
         from postgres_database import PostgresDatabase
@@ -2254,83 +2325,105 @@ def run() -> None:
             Database(os.environ.get("DATABASE_PATH", "playlist_bot.sqlite3"))
         )
         LOGGER.info("Using SQLite archive database")
-    api = TelegramAPI(token)
-    _start_download_worker(database, api)
+    try:
+        worker, stop_event = _start_download_worker(database, api)
+    except Exception:
+        database.close()
+        raise
     if archive_chat_id is None:
         LOGGER.info("Shared Telegram archive disabled")
     else:
-        LOGGER.info("Shared Telegram archive enabled: chat_id=%s", archive_chat_id)
-    contact_email = os.environ.get("MUSICBRAINZ_CONTACT_EMAIL", "").strip()
-    metadata_provider = None
+        LOGGER.info("Shared Telegram archive enabled")
     if contact_email:
-        metadata_provider = MusicBrainzProvider(contact_email)
         LOGGER.info("MusicBrainz audio metadata enrichment enabled")
     else:
         LOGGER.info("MusicBrainz audio metadata enrichment disabled")
-    ytmusic_enabled_value = os.environ.get("YTMUSIC_ENABLED", "true").strip().lower()
     if ytmusic_enabled_value in {"1", "true", "yes", "on"}:
-        metadata_search_provider = YouTubeMusicProvider()
         LOGGER.info("YouTube Music metadata search enabled")
-    elif ytmusic_enabled_value in {"0", "false", "no", "off"}:
-        metadata_search_provider = None
-        LOGGER.info("YouTube Music metadata search disabled")
     else:
-        raise RuntimeError(
-            "YTMUSIC_ENABLED must be a boolean value (true/false, yes/no, or 1/0)."
-        )
+        LOGGER.info("YouTube Music metadata search disabled")
     offset: int | None = None
     LOGGER.info("Playlist bot started")
 
-    while True:
-        try:
-            updates = api.call(
-                "getUpdates",
-                timeout=30,
-                offset=offset,
-                allowed_updates=["message", "callback_query"],
+    try:
+        while True:
+            try:
+                updates = api.call(
+                    "getUpdates",
+                    timeout=30,
+                    offset=offset,
+                    allowed_updates=["message", "callback_query"],
+                )
+                for update in updates:
+                    offset = update["update_id"] + 1
+                    try:
+                        if "callback_query" in update:
+                            handle_callback(
+                                update["callback_query"],
+                                database,
+                                api,
+                                archive_chat_id,
+                            )
+                        elif "message" in update:
+                            handle_message(
+                                update["message"],
+                                database,
+                                api,
+                                metadata_provider,
+                                archive_chat_id,
+                                metadata_search_provider,
+                            )
+                    except Exception as error:
+                        LOGGER.error(
+                            "Telegram update failed",
+                            extra={
+                                "event": "telegram.update_failed",
+                                "exception_type": type(error).__name__,
+                            },
+                        )
+                        chat_id = update.get("message", {}).get("chat", {}).get("id")
+                        if chat_id is None:
+                            chat_id = (
+                                update.get("callback_query", {})
+                                .get("message", {})
+                                .get("chat", {})
+                                .get("id")
+                            )
+                        if chat_id is not None:
+                            try:
+                                api.send_message(chat_id, "Sorry, that request failed. Please try again.")
+                            except TelegramAPIError as error:
+                                LOGGER.error(
+                                    "Could not send update failure notification",
+                                    extra={
+                                        "event": "telegram.failure_notification_failed",
+                                        "error_code": error.error_code,
+                                    },
+                                )
+            except TelegramAPIError as error:
+                LOGGER.error(
+                    "Telegram polling failed; retrying shortly",
+                    extra={
+                        "event": "telegram.polling_failed",
+                        "error_code": error.error_code,
+                    },
+                )
+                time.sleep(3)
+    except KeyboardInterrupt:
+        LOGGER.info("Shutdown requested", extra={"event": "application.shutdown"})
+    finally:
+        stop_event.set()
+        worker.join(timeout=15)
+        if worker.is_alive():
+            LOGGER.warning(
+                "Download worker did not stop before the shutdown timeout",
+                extra={"event": "download.worker_shutdown_timeout"},
             )
-            for update in updates:
-                offset = update["update_id"] + 1
-                try:
-                    if "callback_query" in update:
-                        handle_callback(
-                            update["callback_query"],
-                            database,
-                            api,
-                            archive_chat_id,
-                        )
-                    elif "message" in update:
-                        handle_message(
-                            update["message"],
-                            database,
-                            api,
-                            metadata_provider,
-                            archive_chat_id,
-                            metadata_search_provider,
-                        )
-                except Exception:
-                    LOGGER.exception("Failed to handle Telegram update %s", update["update_id"])
-                    chat_id = update.get("message", {}).get("chat", {}).get("id")
-                    if chat_id is None:
-                        chat_id = (
-                            update.get("callback_query", {})
-                            .get("message", {})
-                            .get("chat", {})
-                            .get("id")
-                        )
-                    if chat_id is not None:
-                        try:
-                            api.send_message(chat_id, "Sorry, that request failed. Please try again.")
-                        except TelegramAPIError:
-                            LOGGER.exception("Could not send update failure notification")
-        except TelegramAPIError:
-            LOGGER.exception("Telegram polling failed; retrying shortly")
-            time.sleep(3)
+        database.close()
 
 
 if __name__ == "__main__":
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-    )
+    handler = logging.StreamHandler()
+    handler.setFormatter(StructuredLogFormatter())
+    logging.basicConfig(level=logging.INFO, handlers=[handler])
     run()

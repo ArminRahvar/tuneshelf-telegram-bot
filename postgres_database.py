@@ -1,10 +1,14 @@
 """PostgreSQL persistence adapter for the Telegram-independent archive service."""
 
 from contextlib import contextmanager
+import logging
 from typing import TYPE_CHECKING, Any, Iterator
 
 if TYPE_CHECKING:
     from app.database.library_repository import LibraryRepository
+
+
+LOGGER = logging.getLogger("playlist_bot.database")
 
 
 class PostgresDatabase:
@@ -35,14 +39,37 @@ class PostgresDatabase:
             self._library_repository = LibraryRepository(self.url)
         return self._library_repository
 
+    def close(self) -> None:
+        if self._library_repository is not None:
+            self._library_repository.close()
+
     @contextmanager
     def _connection(self) -> Iterator[Any]:
-        connection = self._connect()
+        try:
+            connection = self._connect()
+        except Exception as error:
+            LOGGER.error(
+                "PostgreSQL connection failed",
+                extra={
+                    "event": "database.connection_failed",
+                    "database_backend": "postgresql",
+                    "exception_type": type(error).__name__,
+                },
+            )
+            raise
         try:
             yield connection
             connection.commit()
-        except Exception:
+        except Exception as error:
             connection.rollback()
+            LOGGER.error(
+                "PostgreSQL transaction failed",
+                extra={
+                    "event": "database.transaction_failed",
+                    "database_backend": "postgresql",
+                    "exception_type": type(error).__name__,
+                },
+            )
             raise
         finally:
             connection.close()
@@ -392,7 +419,7 @@ class PostgresDatabase:
                     """
                     SELECT id FROM tracks WHERE playlist_id = %s
                       AND ((source_chat_id = %s AND source_message_id = %s)
-                        OR (%s IS NOT NULL AND file_unique_id = %s))
+                        OR (%s::text IS NOT NULL AND file_unique_id = %s))
                     ORDER BY id LIMIT 1
                     """,
                     (playlist["id"], source_chat_id, source_message_id, file_unique_id, file_unique_id),
@@ -403,7 +430,7 @@ class PostgresDatabase:
                 """
                 SELECT id FROM tracks WHERE playlist_id = %s
                   AND ((source_chat_id = %s AND source_message_id = %s)
-                    OR (%s IS NOT NULL AND file_unique_id = %s))
+                    OR (%s::text IS NOT NULL AND file_unique_id = %s))
                 ORDER BY id LIMIT 1
                 """,
                 (playlist["id"], source_chat_id, source_message_id, file_unique_id, file_unique_id),
@@ -472,10 +499,10 @@ class PostgresDatabase:
                           AND position(lower(%s) in lower(tag.name)) > 0
                     )
                 )
-                  AND (%s IS NULL OR t.rating = %s)
-                  AND (%s IS NULL OR t.release_year = %s)
+                  AND (%s::integer IS NULL OR t.rating = %s)
+                  AND (%s::integer IS NULL OR t.release_year = %s)
                   AND (
-                    %s IS NULL
+                    %s::boolean IS NULL
                     OR (%s = TRUE AND EXISTS (
                         SELECT 1 FROM telegram_message_references r
                         WHERE r.track_id = t.id AND r.owner_user_id = p.user_id
@@ -528,7 +555,7 @@ class PostgresDatabase:
                 FROM metadata_only_tracks
                 WHERE owner_user_id=%s AND position(lower(%s) in lower(
                     concat_ws(' ', title, performer, release_title)
-                ))>0 AND (%s IS NULL OR release_year=%s)
+                ))>0 AND (%s::integer IS NULL OR release_year=%s)
                 ORDER BY id DESC LIMIT %s OFFSET %s
                 """,
                 (user_id, query, release_year, release_year, limit, offset),
@@ -751,7 +778,7 @@ class PostgresDatabase:
                 """
                 SELECT id FROM tracks WHERE playlist_id = %s AND (
                     (source_chat_id = %s AND source_message_id = %s)
-                    OR (%s IS NOT NULL AND file_unique_id = %s)
+                    OR (%s::text IS NOT NULL AND file_unique_id = %s)
                 ) LIMIT 1
                 """,
                 (
@@ -837,7 +864,8 @@ class PostgresDatabase:
             )
             connection.execute(
                 """
-                INSERT INTO user_states(user_id, action) VALUES (%s, %s)
+                INSERT INTO user_interaction_states(user_id, action)
+                VALUES (%s, %s)
                 ON CONFLICT(user_id) DO UPDATE SET action = EXCLUDED.action
                 """,
                 (user_id, action),
@@ -846,13 +874,17 @@ class PostgresDatabase:
     def get_user_state(self, user_id: int) -> str | None:
         with self._connection() as connection:
             row = connection.execute(
-                "SELECT action FROM user_states WHERE user_id = %s", (user_id,)
+                "SELECT action FROM user_interaction_states WHERE user_id = %s",
+                (user_id,),
             ).fetchone()
             return row["action"] if row else None
 
     def clear_user_state(self, user_id: int) -> None:
         with self._connection() as connection:
-            connection.execute("DELETE FROM user_states WHERE user_id = %s", (user_id,))
+            connection.execute(
+                "DELETE FROM user_interaction_states WHERE user_id = %s",
+                (user_id,),
+            )
 
     def save_pending_track(
         self, user_id: int, source_chat_id: int, source_message_id: int,
@@ -869,7 +901,7 @@ class PostgresDatabase:
             )
             connection.execute(
                 """
-                INSERT INTO pending_tracks (
+                INSERT INTO pending_track_submissions (
                     user_id, source_chat_id, source_message_id, title, performer,
                     media_type, file_unique_id, release_title, musicbrainz_recording_id,
                     telegram_file_id, duration_seconds, mime_type, original_filename,
@@ -904,7 +936,8 @@ class PostgresDatabase:
                 SELECT title, performer, media_type, file_unique_id, release_title,
                        musicbrainz_recording_id, telegram_file_id, duration_seconds,
                        mime_type, original_filename, release_year
-                FROM pending_tracks WHERE user_id = %s AND source_chat_id = %s
+                FROM pending_track_submissions
+                WHERE user_id = %s AND source_chat_id = %s
                   AND source_message_id = %s
                 """,
                 (user_id, source_chat_id, source_message_id),
@@ -916,7 +949,8 @@ class PostgresDatabase:
         with self._connection() as connection:
             connection.execute(
                 """
-                DELETE FROM pending_tracks WHERE user_id = %s AND source_chat_id = %s
+                DELETE FROM pending_track_submissions
+                WHERE user_id = %s AND source_chat_id = %s
                   AND source_message_id = %s
                 """,
                 (user_id, source_chat_id, source_message_id),
@@ -986,11 +1020,12 @@ class PostgresDatabase:
                 LEFT JOIN catalog_tracks AS track ON track.id = asset.track_id
                 WHERE asset.archive_chat_id = %s AND asset.is_available
                   AND (
-                    (%s IS NOT NULL AND asset.telegram_file_unique_id = %s)
-                    OR (%s IS NOT NULL AND track.musicbrainz_recording_id = %s)
+                    (%s::text IS NOT NULL AND asset.telegram_file_unique_id = %s)
+                    OR (%s::text IS NOT NULL AND track.musicbrainz_recording_id = %s)
                   )
                 ORDER BY CASE
-                    WHEN %s IS NOT NULL AND asset.telegram_file_unique_id = %s THEN 0
+                    WHEN %s::text IS NOT NULL
+                         AND asset.telegram_file_unique_id = %s THEN 0
                     ELSE 1
                 END, asset.id
                 LIMIT 1
@@ -1128,8 +1163,8 @@ class PostgresDatabase:
                 FROM archive_assets
                 WHERE archive_chat_id = %s
                   AND (
-                    (%s IS NOT NULL AND telegram_file_unique_id = %s)
-                    OR (%s IS NULL AND archive_message_id = %s)
+                    (%s::text IS NOT NULL AND telegram_file_unique_id = %s)
+                    OR (%s::text IS NULL AND archive_message_id = %s)
                   )
                 """,
                 (
@@ -1193,7 +1228,8 @@ class PostgresDatabase:
                 WHERE r.track_id = %s AND r.owner_user_id = %s
                   AND p.user_id = %s AND r.is_available
                 ORDER BY CASE
-                    WHEN %s IS NOT NULL AND r.source_chat_id = %s THEN 0
+                    WHEN %s::bigint IS NOT NULL
+                         AND r.source_chat_id = %s THEN 0
                     ELSE 1
                 END, r.id
                 LIMIT 1

@@ -1,3 +1,5 @@
+import json
+import logging
 import tempfile
 import unittest
 from pathlib import Path
@@ -5,7 +7,13 @@ from unittest.mock import MagicMock, patch
 
 from sqlalchemy import select
 
-from bot import TelegramAPI, TelegramAPIError, handle_callback, handle_message
+from bot import (
+    StructuredLogFormatter,
+    TelegramAPI,
+    TelegramAPIError,
+    handle_callback,
+    handle_message,
+)
 from app.database.runtime import RuntimeDatabase
 from app.database.models import CatalogTrack
 from database import Database
@@ -44,6 +52,27 @@ class BotTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.database.library_repository.close()
         self.directory.cleanup()
+
+    def test_structured_formatter_emits_only_approved_context_fields(self) -> None:
+        record = logging.LogRecord(
+            name="playlist_bot.database",
+            level=logging.ERROR,
+            pathname=__file__,
+            lineno=1,
+            msg="Database operation failed",
+            args=(),
+            exc_info=None,
+        )
+        record.event = "database.operation_failed"
+        record.database_backend = "postgresql"
+        record.exception_type = "OperationalError"
+        record.database_url = "postgresql://secret"
+        record.user_id = 123456
+        formatted = json.loads(StructuredLogFormatter().format(record))
+        self.assertEqual(formatted["event"], "database.operation_failed")
+        self.assertEqual(formatted["database_backend"], "postgresql")
+        self.assertNotIn("database_url", formatted)
+        self.assertNotIn("user_id", formatted)
 
     def test_search_select_downloads_and_queues_youtube_result(self) -> None:
         class FakeSearchProvider:

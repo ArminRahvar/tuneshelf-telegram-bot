@@ -18,9 +18,12 @@ worker process.
 | `metadata.py` | Provider-independent metadata search result and provider interfaces |
 | `youtube_music.py` | YouTube Music song search and normalized metadata results |
 | `musicbrainz.py` | Synchronous MusicBrainz recording lookup, response parsing, throttling, and in-memory caching for optional audio enrichment |
-| `app/database/models.py` | SQLAlchemy models for the normalized catalog, archive, library, playlist, and personal metadata schema |
+| `app/database/models.py` | SQLAlchemy models for the normalized catalog, archive, library, playlist, personal metadata, and migration-preserved interaction state |
 | `app/database/legacy_inventory.py` | Read-only legacy database inventory for migration preflight |
-| `app/database/legacy_backfill.py` | Dry-run-by-default import from a legacy SQLite/PostgreSQL database into the normalized schema |
+| `app/database/legacy_backfill.py` | Read-only full SQLite snapshot, dry-run, transactional PostgreSQL import, and source-to-target verification |
+| `app/database/rehearsal.py` | Protected online SQLite backups, restore checks, disposable-target migration rehearsal, and reconciliation reports |
+| `app/database/healthcheck.py` | Sanitized PostgreSQL connectivity and Alembic-head readiness check |
+| `app/database/postgres_backup.py` | Protected PostgreSQL custom-format dumps, archive verification, and bounded file retention |
 | `app/database/download_repository.py` | Owner-scoped download job enqueue, lifecycle, retry, cancellation, and batch persistence |
 | `app/services/download_service.py` | Coordinates queued download processing and conversion without Telegram handlers |
 | `app/integrations/downloader.py` | yt-dlp/FFmpeg downloader and processor adapters behind protocols |
@@ -33,6 +36,14 @@ collection membership is optional. Existing SQLite and PostgreSQL legacy
 library rows are imported in-place at startup before runtime library access;
 the legacy tables remain available for compatibility. The normalized repository
 has SQLite and PostgreSQL contract coverage, with PostgreSQL execution in CI.
+The explicit full-snapshot migration preserves normalized-only rows and legacy
+lineage; it targets an empty PostgreSQL database and does not perform production
+cutover. Phase 3 exercised the full source snapshot against a local disposable
+PostgreSQL database, then verified IDs, mappings, ownership, playlist
+relationships/order, references, archive rows, pending/state rows, and download
+job status. PostgreSQL repository operations and mocked bot startup/shutdown
+were also exercised without Telegram traffic. These checks do not certify
+production configuration or a cutover.
 
 When `ARCHIVE_CHAT_ID` is configured, new saved submissions are copied to that
 private Telegram channel. Available archive message references are reused by
@@ -42,6 +53,8 @@ locations in normalized `archive_assets`, separately from user-owned message
 references. New assets link to a normalized catalog track; old archive records
 are imported without inventing track metadata and can be linked when a user
 submits matching audio later.
+Deleting a catalog track now nulls the optional asset-to-track link rather than
+cascading deletion of the shared Telegram archive reference.
 
 The bot stores Telegram message references and metadata; it does not download
 audio binaries. It uses Telegram's server-side `copyMessage` to place a
@@ -78,6 +91,18 @@ sequentially.
   responsibilities.
 - The download queue and yt-dlp/FFmpeg adapters exist, but there is no persistent
   worker process or Telegram archive/upload registration yet.
+- The runtime still supports SQLite and PostgreSQL. Production remains on its
+  existing SQLite configuration; no production cutover has been performed.
+- Playlist reordering has no repository/service operation and remains
+  unverified.
+- Automated PostgreSQL backup scheduling, retention, off-host storage, and
+  monitoring/alerting are not configured. Backup generation and scoped file
+  retention are implemented, but scheduling, secret injection and off-host
+  storage require operator setup. The healthcheck and sanitized structured
+  error events require operator-run monitoring.
+- Post-cutover rollback has not been rehearsed; once PostgreSQL accepts
+  production writes, the old SQLite file cannot be used as a lossless rollback
+  target without reconciling those writes.
 
 ## Target architecture
 
