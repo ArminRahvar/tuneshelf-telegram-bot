@@ -14,6 +14,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     column,
+    false,
     func,
     true,
 )
@@ -539,6 +540,9 @@ class UserPreference(Base):
         primary_key=True,
     )
     delivery_mode: Mapped[str] = mapped_column(String(16), nullable=False)
+    shared_archive_consent: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=false()
+    )
 
 
 class DownloadJob(Base):

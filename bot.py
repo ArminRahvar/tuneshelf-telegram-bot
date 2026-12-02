@@ -405,20 +405,40 @@ def _show_settings(
     message_id: int | None,
 ) -> None:
     mode = PersonalMusicArchive(database).get_delivery_mode(user_id)
+    archive_consent = database.library_repository.has_shared_archive_consent(user_id)
     description = (
         "Copy source message (recommended; hides source attribution)."
         if mode == "copy"
         else "Forward source message (preserves source attribution)."
     )
+    archive_status = (
+        "Future copies to the shared archive are allowed."
+        if archive_consent
+        else "Future audio remains private and is not copied to the shared archive."
+    )
     _edit_or_send(
         api,
         chat_id,
         f"⚙️ Delivery preference: {description}\n\nTelegram must still allow the bot to "
-        "access the original source message.",
+        "access the original source message.\n\n"
+        f"Shared archive: {archive_status}\n"
+        "When allowed, new audio you add may be copied to the shared archive for reuse "
+        "by other TuneShelf users. Turning this off stops future copies but does not "
+        "remove audio already archived.",
         [
             [
                 _button("Copy without attribution", "delivery:copy"),
                 _button("Forward with attribution", "delivery:forward"),
+            ],
+            [
+                _button(
+                    "Turn off future archive copies"
+                    if archive_consent
+                    else "Allow future archive copies",
+                    "shared_archive:disable"
+                    if archive_consent
+                    else "shared_archive:enable",
+                )
             ],
             [_button("⬅️ Main menu", "home")],
         ],
@@ -804,7 +824,8 @@ def _save_track(
     )
     database.delete_pending_track(user_id, source_chat_id, source_message_id)
     archive_notice = None
-    if archive_chat_id is not None:
+    archive_consent = database.library_repository.has_shared_archive_consent(user_id)
+    if archive_chat_id is not None and archive_consent:
         archived = database.find_shared_archive_reference(
             archive_chat_id,
             pending["file_unique_id"],
@@ -895,6 +916,11 @@ def _save_track(
                 file_unique_id=archived["telegram_file_unique_id"],
                 original_filename=archived["original_filename"],
             )
+    elif archive_chat_id is not None:
+        archive_notice = (
+            "Saved privately. This audio was not copied to the shared archive. "
+            "You can allow future archive copies in Settings."
+        )
     return track_id, saved, archive_notice
 
 
@@ -1018,7 +1044,8 @@ def handle_message(
         api.send_message(
             chat_id,
             "Send a Telegram audio message, voice message, or audio document to add it. "
-            "The file stays in Telegram; this bot only saves a message reference.",
+            "The bot stores its Telegram reference and metadata. Audio is only copied "
+            "to the shared archive if you allow future copies in Settings.",
         )
         return
     if text == "📚 My Library":
@@ -1755,7 +1782,8 @@ def handle_callback(
             api,
             chat_id,
             "Send a Telegram audio message, voice message, or audio document to add it. "
-            "The bot stores a reference and metadata, never the audio file.",
+            "The bot stores its Telegram reference and metadata. Audio is only copied "
+            "to the shared archive if you allow future copies in Settings.",
             [[_button("⬅️ Main menu", "home")]],
             message_id,
         )
@@ -1807,6 +1835,15 @@ def handle_callback(
     elif action == "stats":
         _show_statistics(user_id, chat_id, database, api, message_id)
     elif action == "settings":
+        _show_settings(user_id, chat_id, database, api, message_id)
+    elif action == "shared_archive" and len(parts) == 2 and parts[1] in {
+        "enable",
+        "disable",
+    }:
+        database.library_repository.set_shared_archive_consent(
+            user_id,
+            parts[1] == "enable",
+        )
         _show_settings(user_id, chat_id, database, api, message_id)
     elif action == "downloads":
         _show_downloads(user_id, chat_id, database, api, message_id)
@@ -2150,7 +2187,7 @@ def handle_callback(
             if archive_chat_id is not None and archive_notice is None:
                 status += "\nAvailable from the shared archive."
             elif archive_notice is not None:
-                status += f"\n⚠️ {archive_notice}"
+                status += f"\n{archive_notice}"
             _edit_or_send(
                 api,
                 chat_id,

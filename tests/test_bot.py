@@ -216,6 +216,8 @@ class BotTests(unittest.TestCase):
         archive_chat_id = -100123456789
         self.api.responses["copyMessage"] = {"message_id": 901}
         self.database.create_playlist(8, "Other")
+        self.database.set_shared_archive_consent(7, True)
+        self.database.set_shared_archive_consent(8, True)
 
         for user_id, message_id in ((7, 123), (8, 456)):
             handle_message(
@@ -318,6 +320,8 @@ class BotTests(unittest.TestCase):
         archive_chat_id = -100123456789
         self.api.responses["copyMessage"] = {"message_id": 902}
         self.database.create_playlist(8, "Other")
+        self.database.set_shared_archive_consent(7, True)
+        self.database.set_shared_archive_consent(8, True)
 
         for user_id, message_id, source_title in (
             (7, 125, "First upload"),
@@ -357,6 +361,7 @@ class BotTests(unittest.TestCase):
 
     def test_archive_copy_failure_keeps_saved_source_and_shows_notice(self) -> None:
         archive_chat_id = -100123456789
+        self.database.set_shared_archive_consent(7, True)
         self.api.errors["copyMessage"] = TelegramAPIError(
             "bot is not an administrator",
             error_code=403,
@@ -383,6 +388,133 @@ class BotTests(unittest.TestCase):
         self.assertEqual(len(self.database.list_message_references(7, track["id"])), 1)
         self.assertTrue(
             self.database.get_available_message_reference(7, track["id"])
+        )
+
+    def test_shared_archive_requires_opt_in_and_revocation_preserves_existing_assets(
+        self,
+    ) -> None:
+        archive_chat_id = -100123456789
+        self.api.responses["copyMessage"] = {"message_id": 910}
+
+        def upload(
+            message_id: int,
+            file_unique_id: str,
+            user_id: int = 7,
+        ) -> None:
+            handle_message(
+                {
+                    "chat": {"id": user_id, "type": "private"},
+                    "from": {"id": user_id},
+                    "message_id": message_id,
+                    "audio": {
+                        "title": f"Track {message_id}",
+                        "file_unique_id": file_unique_id,
+                    },
+                },
+                self.database,
+                self.api,
+                archive_chat_id=archive_chat_id,
+            )
+
+        upload(123, "private-file")
+        self.assertFalse(
+            any(
+                method == "copyMessage" and parameters.get("chat_id") == archive_chat_id
+                for method, parameters in self.api.calls
+            )
+        )
+        self.assertIn("Saved privately", self.api.messages[-1][1])
+        self.assertIsNone(
+            self.database.find_shared_archive_reference(
+                archive_chat_id,
+                "private-file",
+            )
+        )
+
+        handle_message(
+            {
+                "chat": {"id": 7, "type": "private"},
+                "from": {"id": 7},
+                "text": "⚙️ Settings",
+            },
+            self.database,
+            self.api,
+        )
+        self.assertIn("may be copied to the shared archive", self.api.messages[-1][1])
+        settings_markup = self.api.messages[-1][2]
+        self.assertIsNotNone(settings_markup)
+        enable_button = settings_markup["inline_keyboard"][1][0]
+        self.assertEqual(enable_button["callback_data"], "shared_archive:enable")
+
+        handle_callback(
+            {
+                "id": "callback-archive-enable",
+                "from": {"id": 7},
+                "message": {
+                    "chat": {"id": 7, "type": "private"},
+                    "message_id": 222,
+                },
+                "data": "shared_archive:enable",
+            },
+            self.database,
+            self.api,
+        )
+        self.assertTrue(self.database.has_shared_archive_consent(7))
+        upload(124, "shared-file")
+        archived = self.database.find_shared_archive_reference(
+            archive_chat_id,
+            "shared-file",
+        )
+        self.assertEqual(archived["archive_message_id"], 910)
+
+        handle_callback(
+            {
+                "id": "callback-archive-disable",
+                "from": {"id": 7},
+                "message": {
+                    "chat": {"id": 7, "type": "private"},
+                    "message_id": 222,
+                },
+                "data": "shared_archive:disable",
+            },
+            self.database,
+            self.api,
+        )
+        self.assertFalse(self.database.has_shared_archive_consent(7))
+        upload(125, "revoked-file")
+
+        archive_copies = [
+            parameters
+            for method, parameters in self.api.calls
+            if method == "copyMessage" and parameters.get("chat_id") == archive_chat_id
+        ]
+        self.assertEqual(
+            archive_copies,
+            [{"chat_id": archive_chat_id, "from_chat_id": 7, "message_id": 124}],
+        )
+        self.assertIsNotNone(
+            self.database.find_shared_archive_reference(
+                archive_chat_id,
+                "shared-file",
+            )
+        )
+        self.assertIsNone(
+            self.database.find_shared_archive_reference(
+                archive_chat_id,
+                "revoked-file",
+            )
+        )
+        upload(126, "shared-file", user_id=8)
+        other_user_track = self.database.list_library(8, 10)[0]
+        self.assertEqual(
+            {
+                reference["source_chat_id"]
+                for reference in self.database.list_message_references(
+                    8,
+                    other_user_track["id"],
+                )
+            },
+            {8},
         )
 
     def test_musicbrainz_metadata_is_saved_without_changing_source_message(self) -> None:

@@ -1285,3 +1285,38 @@ class LibraryRepository:
                     .values(delivery_mode=mode)
                 )
             return True
+
+    def has_shared_archive_consent(self, user_id: int) -> bool:
+        with self.engine.connect() as connection:
+            consent = connection.execute(
+                select(UserPreference.shared_archive_consent).where(
+                    UserPreference.user_id == user_id
+                )
+            ).scalar_one_or_none()
+            return consent is True
+
+    def set_shared_archive_consent(self, user_id: int, consent: bool) -> bool:
+        if not isinstance(consent, bool):
+            raise ValueError("Shared archive consent must be a boolean.")
+        with self.engine.begin() as connection:
+            self._ensure_user(connection, user_id)
+            existing = connection.execute(
+                select(UserPreference.user_id).where(
+                    UserPreference.user_id == user_id
+                )
+            ).first()
+            if existing is None:
+                connection.execute(
+                    UserPreference.__table__.insert().values(
+                        user_id=user_id,
+                        delivery_mode="copy",
+                        shared_archive_consent=consent,
+                    )
+                )
+            else:
+                connection.execute(
+                    update(UserPreference)
+                    .where(UserPreference.user_id == user_id)
+                    .values(shared_archive_consent=consent)
+                )
+            return True

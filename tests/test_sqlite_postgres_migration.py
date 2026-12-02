@@ -263,7 +263,11 @@ class SQLiteToPostgreSQLMigrationTests(unittest.TestCase):
             )
             connection.execute(
                 UserPreference.__table__.insert(),
-                {"user_id": 11, "delivery_mode": "copy"},
+                {
+                    "user_id": 11,
+                    "delivery_mode": "copy",
+                    "shared_archive_consent": True,
+                },
             )
             connection.execute(
                 ArchiveAsset.__table__.insert(),
@@ -622,6 +626,13 @@ class SQLiteToPostgreSQLMigrationTests(unittest.TestCase):
                         .where(UserPreference.user_id == 22)
                     ).scalar_one(),
                     "forward",
+                )
+                self.assertTrue(
+                    connection.execute(
+                        select(UserPreference.shared_archive_consent).where(
+                            UserPreference.user_id == 11
+                        )
+                    ).scalar_one()
                 )
                 legacy_track_map = dict(
                     connection.execute(

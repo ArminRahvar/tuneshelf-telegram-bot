@@ -368,6 +368,12 @@ class NormalizedLibraryContractAssertions:
             repository.search_tracks(other_user_id, "Independent", 10),
             [],
         )
+        self.assertFalse(repository.has_shared_archive_consent(owner_id))
+        self.assertTrue(repository.set_shared_archive_consent(owner_id, True))
+        self.assertTrue(repository.has_shared_archive_consent(owner_id))
+        self.assertFalse(repository.has_shared_archive_consent(other_user_id))
+        self.assertTrue(repository.set_shared_archive_consent(owner_id, False))
+        self.assertFalse(repository.has_shared_archive_consent(owner_id))
 
         self.assertTrue(
             repository.add_track_to_collection(owner_id, track_id, playlist_id)

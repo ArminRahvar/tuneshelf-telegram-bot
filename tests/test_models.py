@@ -57,7 +57,7 @@ class ModelMigrationTests(unittest.TestCase):
         finally:
             connection.close()
 
-        self.assertEqual(revision, "f17a9b2c4d6e")
+        self.assertEqual(revision, "b8c2e0d4f631")
         self.assertIn("archive_assets", tables)
         self.assertIn("download_jobs", tables)
         self.assertIn("pending_track_submissions", tables)

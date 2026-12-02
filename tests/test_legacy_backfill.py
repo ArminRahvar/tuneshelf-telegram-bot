@@ -153,6 +153,7 @@ class LegacyBackfillTests(unittest.TestCase):
         )
         self.assertTrue(repository.set_track_rating(42, existing_track_id, 4))
         self.assertTrue(repository.set_delivery_mode(42, "copy"))
+        self.assertTrue(repository.set_shared_archive_consent(42, True))
 
         backfill_legacy_library(self.source_url)
         backfill_legacy_library(self.source_url)
@@ -173,6 +174,7 @@ class LegacyBackfillTests(unittest.TestCase):
             ["favorites"],
         )
         self.assertEqual(repository.get_delivery_mode(42), "copy")
+        self.assertTrue(repository.has_shared_archive_consent(42))
         engine = create_database_engine(self.source_url)
         try:
             with engine.connect() as connection:

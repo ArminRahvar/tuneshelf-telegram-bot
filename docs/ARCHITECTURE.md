@@ -46,13 +46,15 @@ were also exercised without Telegram traffic. These checks do not certify
 production configuration or a cutover.
 
 When `ARCHIVE_CHAT_ID` is configured, new saved submissions are copied to that
-private Telegram channel. Available archive message references are reused by
-`file_unique_id` across users and preferred during playback. Archive failures
-leave the original source reference usable. The adapters record shared archive
-locations in normalized `archive_assets`, separately from user-owned message
-references. New assets link to a normalized catalog track; old archive records
-are imported without inventing track metadata and can be linked when a user
-submits matching audio later.
+private Telegram channel only after the user opts in through Settings. Consent
+is off by default; revoking it prevents future copies and does not remove
+previously archived assets. Available archive message references are reused by
+`file_unique_id` across consenting users and preferred during playback. Archive
+failures leave the original source reference usable. The adapters record shared
+archive locations in normalized `archive_assets`, separately from user-owned
+message references. New assets link to a normalized catalog track; old archive
+records are imported without inventing track metadata and can be linked when a
+user submits matching audio later.
 Deleting a catalog track now nulls the optional asset-to-track link rather than
 cascading deletion of the shared Telegram archive reference.
 
