@@ -125,6 +125,7 @@ class ArchiveRepository(Protocol):
         provider_url: str | None = None,
         release_year: int | None = None,
         source_provider: str | None = None,
+        source_identifier: str | None = None,
     ) -> int: ...
 
 
@@ -256,6 +257,7 @@ class PersonalMusicArchive:
         metadata: TrackMetadata,
         provider_url: str | None = None,
         source_provider: str | None = None,
+        source_identifier: str | None = None,
     ) -> int:
         return self.repository.create_metadata_only_track(
             owner_user_id,
@@ -266,4 +268,5 @@ class PersonalMusicArchive:
             provider_url,
             metadata.release_year,
             source_provider,
+            source_identifier,
         )

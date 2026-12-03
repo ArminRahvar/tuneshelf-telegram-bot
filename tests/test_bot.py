@@ -19,7 +19,7 @@ from bot import (
     handle_message,
 )
 from app.database.runtime import RuntimeDatabase
-from app.database.models import CatalogTrack, DownloadDeliveryAttempt
+from app.database.models import CatalogTrack, DownloadDeliveryAttempt, TrackSource
 from database import Database
 from metadata import MetadataSearchResult
 from musicbrainz import MusicBrainzError, RecordingMetadata
@@ -114,6 +114,7 @@ class BotTests(unittest.TestCase):
                 ),
                 finalize_delivery=lambda job: _finalize_download_receipt(
                     self.database,
+                    api,
                     job,
                 ),
             )
@@ -172,12 +173,12 @@ class BotTests(unittest.TestCase):
                 return [
                     MetadataSearchResult(
                         provider="youtube_music",
-                        identifier="video-id",
+                        identifier="abc123DEF_-",
                         title="Track",
                         artist="Artist",
                         release_title=None,
                         release_year=2024,
-                        provider_url="https://music.youtube.com/watch?v=video-id",
+                        provider_url="https://music.youtube.com/watch?v=abc123DEF_-",
                     )
                 ]
 
@@ -186,7 +187,7 @@ class BotTests(unittest.TestCase):
             {
                 "chat": {"id": 7, "type": "private"},
                 "from": {"id": 7},
-                "text": "🔎 Search",
+                "text": "🔎 Search Online",
             },
             self.database,
             self.api,
@@ -206,7 +207,7 @@ class BotTests(unittest.TestCase):
         self.assertEqual(provider.query, "Track Artist")
         self.assertEqual(provider.limit, 5)
         self.assertTrue(
-            self.database.get_user_state(7).startswith("download_search_results:")
+            self.database.get_user_state(7).startswith("online_search_results:")
         )
 
         handle_callback(
@@ -217,7 +218,31 @@ class BotTests(unittest.TestCase):
                     "chat": {"id": 7, "type": "private"},
                     "message_id": 221,
                 },
-                "data": "download_search:0",
+                "data": "online_result:0",
+            },
+            self.database,
+            self.api,
+        )
+
+        self.assertEqual(self.database.download_repository.list_for_user(7), [])
+        self.assertEqual(self.database.list_library(7, 10), [])
+        choice_buttons = [
+            button["callback_data"]
+            for row in self.api.calls[-1][1]["reply_markup"]["inline_keyboard"]
+            for button in row
+        ]
+        self.assertIn("online_download:0", choice_buttons)
+        self.assertIn("online_library:0", choice_buttons)
+
+        handle_callback(
+            {
+                "id": "explicitly-download-search-result",
+                "from": {"id": 7},
+                "message": {
+                    "chat": {"id": 7, "type": "private"},
+                    "message_id": 221,
+                },
+                "data": "online_download:0",
             },
             self.database,
             self.api,
@@ -227,9 +252,11 @@ class BotTests(unittest.TestCase):
         self.assertEqual(len(jobs), 1)
         self.assertEqual(
             jobs[0]["source_url"],
-            "https://music.youtube.com/watch?v=video-id",
+            "https://music.youtube.com/watch?v=abc123DEF_-",
         )
-        self.assertIsNotNone(jobs[0]["track_id"])
+        self.assertEqual(jobs[0]["status"], "pending")
+        self.assertIsNone(jobs[0]["track_id"])
+        self.assertEqual(self.database.list_library(7, 10), [])
         self.assertIsNone(self.database.get_user_state(7))
 
     def test_download_button_prompts_for_url_and_queues_job(self) -> None:
@@ -1004,14 +1031,77 @@ class BotTests(unittest.TestCase):
                 return [
                     MetadataSearchResult(
                         provider="youtube_music",
-                        identifier="video-id",
+                        identifier="abc123DEF_-",
                         title="Metadata Track",
                         artist="Artist",
                         release_title="Album",
                         release_year=2024,
-                        provider_url="https://music.youtube.com/watch?v=video-id",
+                        provider_url="https://music.youtube.com/watch?v=abc123DEF_-",
                     )
                 ]
+
+        provider = FakeProvider()
+        handle_message(
+            {
+                "chat": {"id": 7, "type": "private"},
+                "from": {"id": 7},
+                "text": "Metadata Track - Artist",
+            },
+            self.database,
+            self.api,
+            metadata_search_provider=provider,
+        )
+
+        self.assertEqual(self.database.list_metadata_only_tracks(7), [])
+        handle_callback(
+            {
+                "id": "choose-youtube-metadata",
+                "from": {"id": 7},
+                "message": {"chat": {"id": 7, "type": "private"}, "message_id": 217},
+                "data": "online_result:0",
+            },
+            self.database,
+            self.api,
+        )
+        self.assertEqual(self.database.list_metadata_only_tracks(7), [])
+        self.assertEqual(self.database.download_repository.list_for_user(7), [])
+        choices = [
+            button["callback_data"]
+            for row in self.api.calls[-1][1]["reply_markup"]["inline_keyboard"]
+            for button in row
+        ]
+        self.assertIn("online_download:0", choices)
+        self.assertIn("online_library:0", choices)
+        handle_callback(
+            {
+                "id": "explicitly-save-metadata",
+                "from": {"id": 7},
+                "message": {"chat": {"id": 7, "type": "private"}, "message_id": 217},
+                "data": "online_library:0",
+            },
+            self.database,
+            self.api,
+        )
+        rows = self.database.list_metadata_only_tracks(7)
+        self.assertEqual(rows[0]["title"], "Metadata Track")
+        self.assertFalse(rows[0]["is_playable"])
+        self.assertEqual(
+            self.database.library_repository.list_message_references(7, rows[0]["id"]),
+            [],
+        )
+        self.assertEqual(self.database.download_repository.list_for_user(7), [])
+        self.assertIn(
+            "Playable asset: not saved (metadata only)",
+            self.api.calls[-1][1]["text"],
+        )
+        self.assertIn(
+            f"library_add:{rows[0]['id']}",
+            {
+                button["callback_data"]
+                for row in self.api.calls[-1][1]["reply_markup"]["inline_keyboard"]
+                for button in row
+            },
+        )
 
         handle_message(
             {
@@ -1021,26 +1111,30 @@ class BotTests(unittest.TestCase):
             },
             self.database,
             self.api,
-            metadata_search_provider=FakeProvider(),
+            metadata_search_provider=provider,
         )
-
-        self.assertEqual(self.database.list_metadata_only_tracks(7), [])
         handle_callback(
             {
-                "id": "choose-youtube-metadata",
+                "id": "choose-same-metadata-again",
                 "from": {"id": 7},
-                "message": {"chat": {"id": 7, "type": "private"}, "message_id": 217},
-                "data": "metadata:0",
+                "message": {"chat": {"id": 7, "type": "private"}, "message_id": 218},
+                "data": "online_result:0",
             },
             self.database,
             self.api,
         )
-        rows = self.database.list_metadata_only_tracks(7)
-        self.assertEqual(rows[0]["title"], "Metadata Track")
-        self.assertIn(
-            "No playable Telegram copy",
-            self.api.calls[-1][1]["text"],
+        handle_callback(
+            {
+                "id": "explicitly-save-same-metadata-again",
+                "from": {"id": 7},
+                "message": {"chat": {"id": 7, "type": "private"}, "message_id": 218},
+                "data": "online_library:0",
+            },
+            self.database,
+            self.api,
         )
+        self.assertEqual(len(self.database.list_metadata_only_tracks(7)), 1)
+        self.assertEqual(len(self.database.list_library(7, 10)), 1)
         with self.database.library_repository.engine.connect() as connection:
             source_provider, source_identifier = connection.execute(
                 select(
@@ -1051,8 +1145,17 @@ class BotTests(unittest.TestCase):
         self.assertEqual(source_provider, "youtube_music")
         self.assertEqual(
             source_identifier,
-            "https://music.youtube.com/watch?v=video-id",
+            "https://music.youtube.com/watch?v=abc123DEF_-",
         )
+        with self.database.library_repository.engine.connect() as connection:
+            source = connection.execute(
+                select(TrackSource).where(
+                    TrackSource.provider == "youtube",
+                    TrackSource.resource_type == "video",
+                    TrackSource.canonical_identifier == "abc123DEF_-",
+                )
+            ).mappings().one()
+        self.assertEqual(source["track_id"], rows[0]["id"])
 
     def test_ambiguous_metadata_search_requires_user_selection(self) -> None:
         class FakeProvider:
@@ -1060,21 +1163,21 @@ class BotTests(unittest.TestCase):
                 return [
                     MetadataSearchResult(
                         "youtube_music",
-                        "first-id",
+                        "abc123DEF_-",
                         "First result",
                         "Artist",
                         None,
                         None,
-                        "https://music.youtube.com/watch?v=first-id",
+                        "https://music.youtube.com/watch?v=abc123DEF_-",
                     ),
                     MetadataSearchResult(
                         "youtube_music",
-                        "second-id",
+                        "xyz123DEF_-",
                         "Second result",
                         "Artist",
                         "Album",
                         None,
-                        "https://music.youtube.com/watch?v=second-id",
+                        "https://music.youtube.com/watch?v=xyz123DEF_-",
                     ),
                 ]
 
@@ -1089,14 +1192,25 @@ class BotTests(unittest.TestCase):
             metadata_search_provider=FakeProvider(),
         )
         keyboard = self.api.messages[-1][2]["inline_keyboard"]
-        self.assertEqual(keyboard[1][0]["callback_data"], "metadata:1")
+        self.assertEqual(keyboard[1][0]["callback_data"], "online_result:1")
 
         handle_callback(
             {
                 "id": "choose-metadata",
                 "from": {"id": 7},
                 "message": {"chat": {"id": 7, "type": "private"}, "message_id": 218},
-                "data": "metadata:1",
+                "data": "online_result:1",
+            },
+            self.database,
+            self.api,
+        )
+        self.assertEqual(self.database.list_metadata_only_tracks(7), [])
+        handle_callback(
+            {
+                "id": "save-second-ambiguous-result",
+                "from": {"id": 7},
+                "message": {"chat": {"id": 7, "type": "private"}, "message_id": 218},
+                "data": "online_library:1",
             },
             self.database,
             self.api,
@@ -1146,6 +1260,18 @@ class BotTests(unittest.TestCase):
             self.database.download_repository.get(7, job_id)["track_id"],
             track_id,
         )
+        self.assertEqual(api.send_message.call_count, 1)
+        prompt = api.send_message.call_args
+        self.assertEqual(prompt.args[0], 7)
+        self.assertIn("add it to a Collection", prompt.args[1])
+        prompt_buttons = [
+            button["callback_data"]
+            for row in prompt.args[2]["inline_keyboard"]
+            for button in row
+        ]
+        self.assertIn(f"library_add:{track_id}", prompt_buttons)
+        playlist_id = repository.list_playlists(7)[0]["id"]
+        self.assertEqual(repository.list_tracks_by_id(7, playlist_id), [])
         api.send_audio.assert_called_once()
         sent_audio_path = api.send_audio.call_args.args[1]
         self.assertEqual(sent_audio_path.name, "downloaded.mp3")
@@ -1442,6 +1568,63 @@ class BotTests(unittest.TestCase):
             if button["callback_data"].startswith("search_play:")
         ]
         self.assertEqual(result_buttons, [f"search_play:{playable_id}"])
+
+    def test_library_search_is_owner_scoped_and_opens_track_management(self) -> None:
+        repository = self.database.library_repository
+        owned_track_id = repository.add_audio_to_library(
+            7, 7, 940, "Shared title", "Artist", "audio", "owned-search-file"
+        )[0]
+        other_track_id = repository.add_audio_to_library(
+            8, 8, 941, "Shared title", "Artist", "audio", "other-search-file"
+        )[0]
+
+        handle_message(
+            {
+                "chat": {"id": 7, "type": "private"},
+                "from": {"id": 7},
+                "text": "🔎 Search Library",
+            },
+            self.database,
+            self.api,
+        )
+        handle_message(
+            {
+                "chat": {"id": 7, "type": "private"},
+                "from": {"id": 7},
+                "text": "Shared title",
+            },
+            self.database,
+            self.api,
+        )
+        result_buttons = [
+            button["callback_data"]
+            for row in self.api.messages[-1][2]["inline_keyboard"]
+            for button in row
+        ]
+        self.assertIn(f"track:{owned_track_id}", result_buttons)
+        self.assertNotIn(f"track:{other_track_id}", result_buttons)
+        self.assertNotIn(f"search_play:{owned_track_id}", result_buttons)
+
+        handle_callback(
+            {
+                "id": "open-owned-library-result",
+                "from": {"id": 7},
+                "message": {"chat": {"id": 7, "type": "private"}, "message_id": 222},
+                "data": f"track:{owned_track_id}",
+            },
+            self.database,
+            self.api,
+        )
+        details = self.api.calls[-1][1]
+        self.assertIn("Shared title", details["text"])
+        detail_buttons = {
+            button["callback_data"]
+            for row in details["reply_markup"]["inline_keyboard"]
+            for button in row
+        }
+        self.assertIn(f"library_add:{owned_track_id}", detail_buttons)
+        self.assertIn(f"edit_track:{owned_track_id}", detail_buttons)
+        self.assertEqual(len(repository.list_library(7, 10)), 1)
 
     def test_track_detail_buttons_edit_personal_data_without_slash_commands(self) -> None:
         track_id = self.database.add_track(
@@ -1747,6 +1930,61 @@ class BotTests(unittest.TestCase):
         with self.assertRaisesRegex(TelegramAPIError, "did not include a result"):
             TelegramAPI("token").call("getUpdates")
 
+    def test_receipt_recovery_shows_collection_action_without_resending_audio(self) -> None:
+        library = self.database.library_repository
+        repository = self.database.download_repository
+        source_url = "https://music.youtube.com/watch?v=recovery123"
+        track_id = library.create_metadata_only_track(
+            7,
+            "Recovery track",
+            provider_url=source_url,
+            source_provider="youtube_music",
+        )
+        job_id = repository.enqueue(7, source_url, track_id=track_id)
+        if job_id is None:
+            self.fail("Expected the recovery test job to be enqueued.")
+        claimed = repository.claim_next()
+        if claimed is None:
+            self.fail("Expected the recovery test job to be claimed.")
+        self.assertTrue(
+            repository.link_track(job_id, track_id, str(claimed["lease_owner"]))
+        )
+        attempt = repository.begin_delivery(
+            7,
+            job_id,
+            7,
+            str(claimed["lease_owner"]),
+        )
+        self.assertTrue(
+            repository.persist_delivery_receipt(
+                int(attempt["id"]),
+                7,
+                903,
+                "recovery-file-id",
+                "recovery-file-unique-id",
+                "audio/mpeg",
+                "recovery.mp3",
+            )
+        )
+        repository.release_for_finalization(job_id)
+        recovered = repository.claim_next()
+        if recovered is None:
+            self.fail("Expected the persisted receipt to be claimed for finalization.")
+        self.assertTrue(recovered["finalize_only"])
+
+        self.assertTrue(_finalize_download_receipt(self.database, self.api, recovered))
+
+        self.assertEqual(repository.get(7, job_id)["status"], "completed")
+        self.assertEqual(
+            library.get_available_message_reference(7, track_id)[
+                "source_message_id"
+            ],
+            903,
+        )
+        self.assertEqual(len(self.api.messages), 1)
+        self.assertIn("add it to a Collection", self.api.messages[0][1])
+        callback_data = self.api.messages[0][2]["inline_keyboard"][0][0]["callback_data"]
+        self.assertEqual(callback_data, f"library_add:{track_id}")
 
     def test_unknown_delivery_requires_explicit_resend_and_creates_new_job(self) -> None:
         repository = self.database.download_repository

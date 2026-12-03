@@ -16,7 +16,12 @@ from urllib.request import Request, urlopen
 from dotenv import load_dotenv
 
 from archive import PersonalMusicArchive, TelegramMessageReference, TrackMetadata
+from app.database.library_repository import TrackIdentityConflictError
 from app.database.runtime import RuntimeDatabase
+from app.database.source_identity import (
+    ProviderIdentityValidationError,
+    provider_asset_identity,
+)
 from database import Database
 from metadata import MetadataProviderError, MetadataSearchProvider
 from musicbrainz import MusicBrainzError, MusicBrainzProvider
@@ -194,9 +199,10 @@ def _reply_menu_markup() -> dict[str, Any]:
     return {
         "keyboard": [
             [{"text": "➕ Add Music"}, {"text": "📚 My Library"}],
-            [{"text": "🔎 Search"}, {"text": "🗂 Collections"}],
-            [{"text": "✨ Discover"}, {"text": "📊 Statistics"}],
-            [{"text": "⬇️ Downloads"}, {"text": "⚙️ Settings"}],
+            [{"text": "🔎 Search Online"}, {"text": "🔎 Search Library"}],
+            [{"text": "🗂 Collections"}, {"text": "✨ Discover"}],
+            [{"text": "📊 Statistics"}, {"text": "⚙️ Settings"}],
+            [{"text": "📜 Download History"}],
         ],
         "resize_keyboard": True,
         "is_persistent": True,
@@ -226,10 +232,10 @@ def _edit_or_send(
 def _home_keyboard() -> list[list[dict[str, str]]]:
     return [
         [_button("➕ Add Music", "add_music"), _button("📚 My Library", "library")],
-        [_button("🔎 Search", "search"), _button("🗂 Collections", "playlists")],
-        [_button("✨ Discover", "discover"), _button("📊 Statistics", "stats")],
-        [_button("⬇️ Downloads", "downloads")],
-        [_button("⚙️ Settings", "settings")],
+        [_button("🔎 Search Online", "download"), _button("🔎 Search Library", "search")],
+        [_button("🗂 Collections", "playlists"), _button("✨ Discover", "discover")],
+        [_button("📊 Statistics", "stats"), _button("⚙️ Settings", "settings")],
+        [_button("📜 Download History", "downloads")],
         [_button("➕ Create collection", "new")],
     ]
 
@@ -279,12 +285,15 @@ def _show_library(
         navigation.append(_button("Next ➡️", f"library_page:{page + 1}"))
     if navigation:
         keyboard.append(navigation)
+    keyboard.append([_button("🔎 Search my library", "search")])
     keyboard.append([_button("⬅️ Main menu", "home")])
     text = (
         f"📚 Your library — page {page + 1}."
         if tracks
         else "Your library is empty. Use Add Music, then send audio to the bot."
     )
+    if notice:
+        text = f"{notice}\n\n{text}"
     _edit_or_send(api, chat_id, text, keyboard, message_id)
 
 
@@ -345,6 +354,7 @@ def _show_track_detail(
     database: Database,
     api: TelegramAPI,
     message_id: int | None,
+    notice: str | None = None,
 ) -> None:
     track = database.library_repository.get_track(user_id, track_id)
     if track is None:
@@ -363,11 +373,18 @@ def _show_track_detail(
         f"Rating: {track['rating']}/5" if track["rating"] is not None else "Rating: not set",
         f"Note: {track['note']}" if track["note"] else "Note: not set",
         "Tags: " + (", ".join(tags) if tags else "none"),
-        f"Playable message references: {available_count}/{len(references)}",
+        (
+            "Playable asset: available"
+            if available_count
+            else "Playable asset: unavailable"
+            if references
+            else "Playable asset: not saved (metadata only)"
+        ),
     ]
     keyboard: list[list[dict[str, str]]] = []
     if available_count:
         keyboard.append([_button("▶ Retrieve track", f"search_play:{track_id}")])
+    keyboard.append([_button("➕ Add to a Collection", f"library_add:{track_id}")])
     keyboard.extend(
         [
             [
@@ -382,7 +399,10 @@ def _show_track_detail(
             [_button("⬅️ My Library", "library")],
         ]
     )
-    _edit_or_send(api, chat_id, "\n".join(lines), keyboard, message_id)
+    text = "\n".join(lines)
+    if notice:
+        text = f"{notice}\n\n{text}"
+    _edit_or_send(api, chat_id, text, keyboard, message_id)
 
 
 def _show_discovery(
@@ -465,31 +485,32 @@ def _show_downloads(
     database: Database,
     api: TelegramAPI,
     message_id: int | None,
+    page: int = 0,
     notice: str | None = None,
 ) -> None:
-    jobs = database.download_repository.list_for_user(user_id)
+    page = max(0, page)
+    page_size = 8
+    all_jobs = database.download_repository.list_for_user(user_id)
+    start = page * page_size
+    jobs = all_jobs[start : start + page_size]
     if not jobs:
-        text = "⬇️ Downloads\n\nNo download jobs yet."
+        text = "📜 Download History\n\nNo download jobs yet."
     else:
-        lines = ["⬇️ Downloads"]
-        for job in jobs[:10]:
-            source = str(job["source_url"])
-            if len(source) > 48:
-                source = source[:45] + "..."
+        lines = [f"📜 Download History — page {page + 1}"]
+        for job in jobs:
             lines.append(
-                f"#{job['id']} · {job['status']} · {job['progress']}% · {source}"
+                f"#{job['id']} · {job['status']} · {job['progress']}%"
             )
-            if job["status"] == "delivery_unknown":
+            if job.get("resolution") == "user_confirmed_received":
                 lines.append(
-                    "  Telegram may have received this file. Choose whether you "
-                    "received it or authorize a resend."
+                    "  Receipt confirmed by you; no Telegram reference was recorded."
                 )
+            if job["status"] in {"failed", "delivery_unknown"} and job.get("error"):
+                lines.append(f"  {str(job['error'])[:160]}")
         text = "\n".join(lines)
-    if notice:
-        text = f"{notice}\n\n{text}"
 
     keyboard: list[list[dict[str, str]]] = []
-    for job in jobs[:10]:
+    for job in jobs:
         job_id = int(job["id"])
         if job["status"] in {"failed", "cancelled"}:
             keyboard.append([_button("🔄 Retry", f"download_retry:{job_id}")])
@@ -502,8 +523,24 @@ def _show_downloads(
             )
         elif job["status"] in {"pending", "processing", "converting"}:
             keyboard.append([_button("❌ Cancel", f"download_cancel:{job_id}")])
+    navigation: list[dict[str, str]] = []
+    if page > 0:
+        navigation.append(_button("⬅️ Previous", f"downloads_page:{page - 1}"))
+    if start + page_size < len(all_jobs):
+        navigation.append(_button("Next ➡️", f"downloads_page:{page + 1}"))
+    if navigation:
+        keyboard.append(navigation)
+    keyboard.append([_button("⬇️ Search online", "download")])
     keyboard.append([_button("➕ Add download URL", "download_add")])
+    if any(
+        job["status"] in {"completed", "failed", "cancelled"}
+        or (job["status"] == "delivery_unknown" and job.get("resolution"))
+        for job in all_jobs
+    ):
+        keyboard.append([_button("🧹 Clear terminal history", "download_clear")])
     keyboard.append([_button("⬅️ Main menu", "home")])
+    if notice:
+        text = f"{notice}\n\n{text}"
     _edit_or_send(api, chat_id, text, keyboard, message_id)
 
 
@@ -792,10 +829,11 @@ def _show_search_results(
     for track in results:
         if filters["metadata_only"]:
             label = f"ℹ #{track['id']} · {_format_track(track)} · metadata only"
-            callback = f"metadata_info:{track['id']}"
+            callback = f"track:{track['id']}"
         else:
-            label = f"▶ #{track['id']} · {_format_track(track)} · {track['playlist_name']}"
-            callback = f"search_play:{track['id']}"
+            state = "▶" if track["is_playable"] else "ℹ"
+            label = f"{state} #{track['id']} · {_format_track(track)}"
+            callback = f"track:{track['id']}"
         keyboard.append([_button(label[:60], callback)])
     if page > 0 or has_next:
         navigation: list[dict[str, str]] = []
@@ -811,6 +849,102 @@ def _show_search_results(
     else:
         text = f'Search results for “{query}” (page {page + 1}):'
     _edit_or_send(api, chat_id, text, keyboard, message_id)
+
+
+def _online_search_candidate(
+    user_id: int,
+    result_index: int,
+    database: Database,
+) -> dict[str, Any] | None:
+    if result_index < 0:
+        return None
+    state = database.get_user_state(user_id)
+    if state is None or not state.startswith(
+        (
+            "online_search_results:",
+            "metadata_results:",
+            "download_search_results:",
+        )
+    ):
+        return None
+    try:
+        candidates = json.loads(state.split(":", maxsplit=1)[1])
+        candidate = candidates[result_index]
+    except (IndexError, TypeError, ValueError, json.JSONDecodeError):
+        return None
+    if not isinstance(candidate, dict):
+        return None
+
+    provider = candidate.get("provider")
+    identifier = candidate.get("identifier")
+    if provider is None and isinstance(candidate.get("recording_id"), str):
+        provider = "musicbrainz"
+        identifier = candidate["recording_id"]
+    title = candidate.get("title")
+    provider_url = candidate.get("provider_url")
+    if provider_url is None and provider == "musicbrainz" and isinstance(identifier, str):
+        provider_url = f"https://musicbrainz.org/recording/{identifier}"
+    if (
+        provider not in {"musicbrainz", "youtube_music"}
+        or not isinstance(identifier, str)
+        or not identifier
+        or not isinstance(title, str)
+        or not title.strip()
+        or not isinstance(provider_url, str)
+    ):
+        return None
+    release_year = candidate.get("release_year")
+    if release_year is not None and (
+        not isinstance(release_year, int)
+        or isinstance(release_year, bool)
+        or not 1000 <= release_year <= 9999
+    ):
+        return None
+    normalized = dict(candidate)
+    normalized.update(
+        provider=provider,
+        identifier=identifier,
+        title=title.strip(),
+        provider_url=provider_url,
+        release_year=release_year,
+    )
+    return normalized
+
+
+def _save_online_search_result(
+    user_id: int,
+    candidate: dict[str, Any],
+    database: Database,
+) -> int:
+    provider = candidate["provider"]
+    identifier = candidate["identifier"]
+    return PersonalMusicArchive(database).save_metadata_only(
+        user_id,
+        TrackMetadata(
+            title=candidate["title"],
+            performer=(
+                candidate.get("artist")
+                if isinstance(candidate.get("artist"), str)
+                else None
+            ),
+            release_title=(
+                candidate.get("release_title")
+                if isinstance(candidate.get("release_title"), str)
+                else None
+            ),
+            musicbrainz_recording_id=(
+                candidate.get("musicbrainz_recording_id")
+                if isinstance(candidate.get("musicbrainz_recording_id"), str)
+                else identifier
+                if provider == "musicbrainz"
+                else None
+            ),
+            release_year=candidate.get("release_year"),
+        ),
+        candidate["provider_url"],
+        source_provider=provider,
+        source_identifier=identifier if provider == "youtube_music" else None,
+    )
 
 
 def _save_track(
@@ -1075,7 +1209,7 @@ def handle_message(
     if text == "📚 My Library":
         _show_library(user_id, chat_id, database, api, None)
         return
-    if text == "🔎 Search":
+    if text == "🔎 Search Library":
         database.clear_user_state(user_id)
         database.set_user_state(user_id, "search")
         _edit_or_send(
@@ -1084,6 +1218,19 @@ def handle_message(
             "Send a title, artist, album, tag, collection, rating (rating:5), "
             "year (year:2024), or playable:true/false filter.",
             [[_button("Cancel", "home")]],
+        )
+        return
+    if text in {"🔎 Search Online", "⬇️ Download"}:
+        database.set_user_state(user_id, "download_search")
+        api.send_message(
+            chat_id,
+            "Search for a song, or use Add download URL to provide a direct link.",
+            _markup(
+                [
+                    [_button("➕ Add download URL", "download_add")],
+                    [_button("📜 Download History", "downloads")],
+                ]
+            ),
         )
         return
     if text == "🗂 Collections":
@@ -1098,7 +1245,7 @@ def handle_message(
     if text == "⚙️ Settings":
         _show_settings(user_id, chat_id, database, api, None)
         return
-    if text == "⬇️ Downloads":
+    if text == "📜 Download History":
         _show_downloads(user_id, chat_id, database, api, None)
         return
     if text.startswith(("http://", "https://")):
@@ -1637,53 +1784,85 @@ def handle_message(
             f"Download queued as job #{job_id}."
             if job_id is not None
             else "This URL already has an active download job.",
-            _markup([[_button("⬇️ Downloads", "downloads")]]),
+            _markup([[_button("📜 Download History", "downloads")]]),
         )
         return
     if state is not None and state.startswith("link:"):
         api.send_message(chat_id, "Send an audio or audio document to associate it.")
+        return
+    if state == "download_search":
+        query = text.strip()
+        if not query or len(query) > 100:
+            api.send_message(chat_id, "Search text must contain 1–100 characters. Try again.")
+            return
+        if metadata_search_provider is None:
+            api.send_message(
+                chat_id,
+                "Online search is unavailable. Use Add download URL to provide a link.",
+                _markup([[_button("➕ Add download URL", "download_add")]]),
+            )
+            return
+        try:
+            matches = metadata_search_provider.search(query, limit=5)
+        except MetadataProviderError as error:
+            LOGGER.warning(
+                "YouTube Music search failed",
+                extra={
+                    "event": "metadata.youtube_music_failed",
+                    "exception_type": type(error).__name__,
+                },
+            )
+            api.send_message(
+                chat_id,
+                "Music search failed. Try again or send a download URL.",
+                _markup([[_button("➕ Add download URL", "download_add")]]),
+            )
+            return
+        if not matches:
+            api.send_message(
+                chat_id,
+                "No online matches found. Try another query or send a direct URL.",
+                _markup([[_button("➕ Add download URL", "download_add")]]),
+            )
+            return
+        candidates = [match.as_dict() for match in matches[:5]]
+        database.set_user_state(
+            user_id,
+            f"online_search_results:{json.dumps(candidates, ensure_ascii=True)}",
+        )
+        keyboard = []
+        for index, match in enumerate(matches[:5]):
+            already_saved = (
+                database.library_repository.get_track_id_for_provider_source(
+                    user_id,
+                    match.provider_url,
+                )
+                is not None
+            )
+            suffix = " · in Library" if already_saved else ""
+            keyboard.append(
+                [
+                    _button(
+                        f"{match.title} — {match.artist or 'Unknown artist'}{suffix}"[
+                            :60
+                        ],
+                        f"online_result:{index}",
+                    )
+                ]
+            )
+        keyboard.append([_button("Search My Library", "search_library")])
+        keyboard.append([_button("Cancel", "home")])
+        api.send_message(
+            chat_id,
+            "Choose a result to see its available actions:",
+            _markup(keyboard),
+        )
         return
     if state == "search":
         query = text.strip()
         if not query or len(query) > 100:
             api.send_message(chat_id, "Search text must contain 1–100 characters. Try again.")
             return
-        if metadata_search_provider is not None:
-            try:
-                matches = metadata_search_provider.search(query, limit=5)
-            except MetadataProviderError as error:
-                LOGGER.warning(
-                    "YouTube Music search failed",
-                    extra={
-                        "event": "metadata.youtube_music_failed",
-                        "exception_type": type(error).__name__,
-                    },
-                )
-                api.send_message(chat_id, f"Music search failed: {error}")
-                return
-            if matches:
-                candidates = [match.as_dict() for match in matches[:5]]
-                database.set_user_state(
-                    user_id,
-                    f"download_search_results:{json.dumps(candidates, ensure_ascii=True)}",
-                )
-                keyboard = [
-                    [
-                        _button(
-                            f"{match.title} — {match.artist or 'Unknown artist'}"[:60],
-                            f"download_search:{index}",
-                        )
-                    ]
-                    for index, match in enumerate(matches[:5])
-                ]
-                keyboard.append([_button("Search library instead", "search_library")])
-                keyboard.append([_button("Cancel", "home")])
-                api.send_message(
-                    chat_id,
-                    "نتیجه‌ها را انتخاب کنید تا دانلود و ارسال فایل آغاز شود:",
-                    _markup(keyboard),
-                )
-                return
         database.set_user_state(user_id, f"search_results:{query}")
         _show_search_results(user_id, chat_id, query, 0, database, api, None)
         return
@@ -1718,8 +1897,8 @@ def handle_message(
         _show_playlist(user_id, chat_id, playlist_id, database, api, None)
         return
 
-    if state is not None and state.startswith("metadata_results:"):
-        api.send_message(chat_id, "Choose a metadata match from the results above.")
+    if state is not None and state.startswith("online_search_results:"):
+        api.send_message(chat_id, "Choose an online result from the list above.")
         return
 
     if metadata_search_provider is not None and state is None:
@@ -1741,14 +1920,14 @@ def handle_message(
         if matches:
             candidates = [match.as_dict() for match in matches[:5]]
             database.set_user_state(
-                user_id, f"metadata_results:{json.dumps(candidates, ensure_ascii=True)}"
+                user_id, f"online_search_results:{json.dumps(candidates, ensure_ascii=True)}"
             )
             keyboard = [
                 [
                     _button(
                         f"{match.title} — {match.artist or 'Unknown artist'} "
                         f"[{match.provider}]"[:60],
-                        f"metadata:{index}",
+                        f"online_result:{index}",
                     )
                 ]
                 for index, match in enumerate(matches[:5])
@@ -1756,8 +1935,8 @@ def handle_message(
             keyboard.append([_button("Cancel", "home")])
             api.send_message(
                 chat_id,
-                "Choose a metadata match from YouTube Music. "
-                "This saves metadata only; it does not create a playable Telegram reference.",
+                "Choose an online result to see its available actions. "
+                "No download or Library entry is created by choosing a result.",
                 _markup(keyboard),
             )
             return
@@ -1871,6 +2050,29 @@ def handle_callback(
         _show_settings(user_id, chat_id, database, api, message_id)
     elif action == "downloads":
         _show_downloads(user_id, chat_id, database, api, message_id)
+    elif action == "downloads_page" and len(parts) == 2:
+        _show_downloads(
+            user_id,
+            chat_id,
+            database,
+            api,
+            message_id,
+            page=max(0, int(parts[1])),
+        )
+    elif action == "download":
+        _clear_interaction_state(database, user_id)
+        database.set_user_state(user_id, "download_search")
+        _edit_or_send(
+            api,
+            chat_id,
+            "Search online for a track, or provide a direct download URL.",
+            [
+                [_button("➕ Add download URL", "download_add")],
+                [_button("📜 Download History", "downloads")],
+                [_button("⬅️ Main menu", "home")],
+            ],
+            message_id,
+        )
     elif action == "download_add":
         database.set_user_state(user_id, "download_url")
         _edit_or_send(
@@ -1917,6 +2119,22 @@ def handle_callback(
                 f"Resend explicitly authorized; new job #{new_job_id} may result "
                 "in a duplicate Telegram message.",
             )
+        _show_downloads(user_id, chat_id, database, api, message_id)
+    elif action == "download_clear":
+        _edit_or_send(
+            api,
+            chat_id,
+            "Clear terminal download history? Active jobs and unresolved delivery "
+            "outcomes will remain. Library tracks, Telegram references, and "
+            "Collections will not be removed.",
+            [
+                [_button("Yes, clear history", "download_clear_confirm")],
+                [_button("Cancel", "downloads")],
+            ],
+            message_id,
+        )
+    elif action == "download_clear_confirm":
+        database.download_repository.clear_terminal_history(user_id)
         _show_downloads(user_id, chat_id, database, api, message_id)
     elif action == "delivery" and len(parts) == 2 and parts[1] in {"copy", "forward"}:
         PersonalMusicArchive(database).set_delivery_mode(user_id, parts[1])
@@ -1966,76 +2184,101 @@ def handle_callback(
                 [[_button("⬅️ Main menu", "home")]],
                 message_id,
             )
-    elif action == "metadata" and len(parts) == 2:
-        state = database.get_user_state(user_id)
-        if state is None or not state.startswith("metadata_results:"):
-            _show_home(api, chat_id, message_id, "Those metadata results have expired.")
+    elif action in {"online_result", "metadata", "download_search"} and len(parts) == 2:
+        try:
+            result_index = int(parts[1])
+        except ValueError:
+            result_index = -1
+        candidate = _online_search_candidate(user_id, result_index, database)
+        if candidate is None:
+            database.clear_user_state(user_id)
+            _show_home(api, chat_id, message_id, "That online result is no longer available.")
+        else:
+            title = candidate["title"]
+            artist = candidate.get("artist")
+            choices = []
+            if provider_asset_identity(candidate["provider_url"]) is not None:
+                choices.append(
+                    [_button("⬇️ Download", f"online_download:{result_index}")]
+                )
+            choices.append(
+                [_button("📚 Add to Library", f"online_library:{result_index}")]
+            )
+            choices.append([_button("Cancel", "home")])
+            _edit_or_send(
+                api,
+                chat_id,
+                f"Selected: {title}"
+                + (f" — {artist}" if isinstance(artist, str) else "")
+                + "\nChoose an action. No download or Library entry has been created.",
+                choices,
+                message_id,
+            )
+    elif action == "online_download" and len(parts) == 2:
+        try:
+            result_index = int(parts[1])
+        except ValueError:
+            result_index = -1
+        candidate = _online_search_candidate(user_id, result_index, database)
+        if candidate is None or provider_asset_identity(candidate["provider_url"]) is None:
+            database.clear_user_state(user_id)
+            _show_home(api, chat_id, message_id, "That downloadable result is no longer available.")
         else:
             try:
-                candidates = json.loads(state.split(":", maxsplit=1)[1])
-                selected = candidates[int(parts[1])]
-                if not isinstance(selected, dict):
-                    raise ValueError("Invalid selection")
-                provider = selected.get("provider")
-                identifier = selected.get("identifier")
-                if provider is None and isinstance(selected.get("recording_id"), str):
-                    provider = "musicbrainz"
-                    identifier = selected["recording_id"]
-                title = selected["title"]
-                artist = selected.get("artist")
-                release_title = selected.get("release_title")
-                provider_url = selected.get("provider_url")
-                if provider_url is None and provider == "musicbrainz":
-                    provider_url = (
-                        f"https://musicbrainz.org/recording/{identifier}"
-                    )
-                if (
-                    provider not in {"musicbrainz", "youtube_music"}
-                    or not isinstance(identifier, str)
-                    or not isinstance(title, str)
-                    or not isinstance(provider_url, str)
-                ):
-                    raise ValueError("Invalid result")
-                release_year = selected.get("release_year")
-                if release_year is not None and (
-                    not isinstance(release_year, int)
-                    or isinstance(release_year, bool)
-                ):
-                    raise ValueError("Invalid release year")
-            except (IndexError, KeyError, TypeError, ValueError, json.JSONDecodeError):
-                database.clear_user_state(user_id)
-                _show_home(api, chat_id, message_id, "That metadata choice is no longer available.")
-            else:
-                PersonalMusicArchive(database).save_metadata_only(
+                job_id = database.download_repository.enqueue(
                     user_id,
-                    TrackMetadata(
-                        title=title,
-                        performer=artist if isinstance(artist, str) else None,
-                        release_title=release_title if isinstance(release_title, str) else None,
-                        musicbrainz_recording_id=(
-                            selected.get("musicbrainz_recording_id")
-                            if isinstance(
-                                selected.get("musicbrainz_recording_id"), str
-                            )
-                            else identifier
-                            if provider == "musicbrainz"
-                            else None
-                        ),
-                        release_year=release_year,
-                    ),
-                    provider_url,
-                    source_provider=provider,
+                    candidate["provider_url"],
                 )
+            except ValueError:
                 database.clear_user_state(user_id)
+                _show_home(api, chat_id, message_id, "That download source is invalid.")
+            else:
+                database.clear_user_state(user_id)
+                text = (
+                    f"Download for “{candidate['title']}” queued as job #{job_id}."
+                    if job_id is not None
+                    else "This source already has an active download."
+                )
                 _edit_or_send(
                     api,
                     chat_id,
-                    f"Saved {title}"
-                    + (f" — {artist}" if isinstance(artist, str) else "")
-                    + " as metadata only. No playable Telegram copy is available; send the "
-                    "audio separately to add a playable track.",
-                    [[_button("Main menu", "home")]],
+                    text,
+                    [
+                        [_button("📜 Download History", "downloads")],
+                        [_button("⬅️ Main menu", "home")],
+                    ],
                     message_id,
+                )
+    elif action == "online_library" and len(parts) == 2:
+        try:
+            result_index = int(parts[1])
+        except ValueError:
+            result_index = -1
+        candidate = _online_search_candidate(user_id, result_index, database)
+        if candidate is None:
+            database.clear_user_state(user_id)
+            _show_home(api, chat_id, message_id, "That online result is no longer available.")
+        else:
+            try:
+                track_id = _save_online_search_result(user_id, candidate, database)
+            except (TrackIdentityConflictError, ProviderIdentityValidationError, ValueError):
+                database.clear_user_state(user_id)
+                _show_home(
+                    api,
+                    chat_id,
+                    message_id,
+                    "This provider result could not be verified and was not saved.",
+                )
+            else:
+                database.clear_user_state(user_id)
+                _show_track_detail(
+                    user_id,
+                    chat_id,
+                    track_id,
+                    database,
+                    api,
+                    message_id,
+                    notice="Added to your Library; an existing catalog track was reused when available.",
                 )
     elif action == "playlists":
         _clear_interaction_state(database, user_id)
@@ -2326,6 +2569,27 @@ def handle_callback(
         _show_home(api, chat_id, message_id, "That menu action is no longer available.")
 
 
+def _prompt_add_to_collection(
+    api: TelegramAPI,
+    user_id: int,
+    track_id: int,
+) -> None:
+    try:
+        api.send_message(
+            user_id,
+            "Saved to your Library. Would you like to add it to a Collection?",
+            _markup([[_button("➕ Add to a Collection", f"library_add:{track_id}")]]),
+        )
+    except TelegramAPIError as error:
+        LOGGER.warning(
+            "Could not show the post-download Collection action",
+            extra={
+                "event": "download.collection_prompt_failed",
+                "exception_type": type(error).__name__,
+            },
+        )
+
+
 def _register_downloaded_audio(
     database: RuntimeDatabase,
     api: TelegramAPI,
@@ -2423,6 +2687,7 @@ def _register_downloaded_audio(
         track_id=track_id,
     ):
         raise RuntimeError("The Telegram receipt is saved but Library finalization failed.")
+    _prompt_add_to_collection(api, user_id, track_id)
 
 
 def _prepare_download_track(
@@ -2482,6 +2747,7 @@ def _prepare_download_track(
 
 def _finalize_download_receipt(
     database: RuntimeDatabase,
+    api: TelegramAPI,
     job: dict[str, Any],
 ) -> bool:
     attempt = job.get("delivery_attempt")
@@ -2493,6 +2759,9 @@ def _finalize_download_receipt(
         attempt_id=int(attempt["id"]),
         track_id=int(job["track_id"]),
     )
+    if finalized:
+        _prompt_add_to_collection(api, int(job["user_id"]), int(job["track_id"]))
+    return finalized
 
 
 def _start_download_worker(
@@ -2529,6 +2798,7 @@ def _start_download_worker(
                     ),
                     finalize_delivery=lambda job: _finalize_download_receipt(
                         database,
+                        api,
                         job,
                     ),
                 )

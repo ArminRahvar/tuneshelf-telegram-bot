@@ -58,11 +58,19 @@ user submits matching audio later.
 Deleting a catalog track now nulls the optional asset-to-track link rather than
 cascading deletion of the shared Telegram archive reference.
 
-The bot stores Telegram message references and metadata; it does not download
-audio binaries. It uses Telegram's server-side `copyMessage` to place a
-submission in the configured shared archive. Playback copies or forwards the
-original or archived message. Updates are polled and handled synchronously and
-sequentially.
+Search Online and Search Library are separate workflows. Online results do not
+create a download or Library entry until the user chooses Download or
+metadata-only Add to Library. Library search is scoped to the user's own
+`LibraryEntry` rows and opens the existing track for playback or management.
+After a successful download, the bot offers an optional Add to Collection
+action; it never creates a Collection automatically.
+
+The bot does not persist downloaded audio binaries in the application database.
+Download workers use temporary files, send the resulting audio through
+`sendAudio`, and persist the Telegram receipt and Library reference. Telegram
+submissions may also be copied with `copyMessage` to the configured shared
+archive. Playback copies or forwards the original or archived message. Updates
+are polled and handled synchronously and sequentially.
 
 ## Implemented behavior
 
@@ -74,9 +82,10 @@ sequentially.
   on matching artists and personal tags.
 - Multiple Telegram message references per saved track and unavailable
   reference tracking.
-- YouTube Music text discovery with metadata-only records; provider results
-  never become playable audio. MusicBrainz is used only for optional audio
-  metadata enrichment.
+- YouTube Music text discovery with explicit Download or metadata-only Library
+  actions; results do not trigger either operation on selection alone.
+  Downloaded audio becomes playable only after its Telegram message is
+  registered. MusicBrainz is used only for optional audio metadata enrichment.
 - SQLite migration tests and application tests using mocked Telegram and
   metadata-provider calls.
 
