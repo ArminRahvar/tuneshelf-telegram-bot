@@ -465,6 +465,7 @@ def _show_downloads(
     database: Database,
     api: TelegramAPI,
     message_id: int | None,
+    notice: str | None = None,
 ) -> None:
     jobs = database.download_repository.list_for_user(user_id)
     if not jobs:
@@ -478,19 +479,29 @@ def _show_downloads(
             lines.append(
                 f"#{job['id']} · {job['status']} · {job['progress']}% · {source}"
             )
+            if job["status"] == "delivery_unknown":
+                lines.append(
+                    "  Telegram may have received this file. Choose whether you "
+                    "received it or authorize a resend."
+                )
         text = "\n".join(lines)
+    if notice:
+        text = f"{notice}\n\n{text}"
 
     keyboard: list[list[dict[str, str]]] = []
     for job in jobs[:10]:
         job_id = int(job["id"])
         if job["status"] in {"failed", "cancelled"}:
-            keyboard.append([
-                _button("🔄 Retry", f"download_retry:{job_id}")
-            ])
-        elif job["status"] in {"pending", "processing", "converting", "uploading"}:
-            keyboard.append([
-                _button("❌ Cancel", f"download_cancel:{job_id}")
-            ])
+            keyboard.append([_button("🔄 Retry", f"download_retry:{job_id}")])
+        elif job["status"] == "delivery_unknown":
+            keyboard.append(
+                [
+                    _button("I received it", f"download_received:{job_id}"),
+                    _button("Resend (may duplicate)", f"download_resend:{job_id}"),
+                ]
+            )
+        elif job["status"] in {"pending", "processing", "converting"}:
+            keyboard.append([_button("❌ Cancel", f"download_cancel:{job_id}")])
     keyboard.append([_button("➕ Add download URL", "download_add")])
     keyboard.append([_button("⬅️ Main menu", "home")])
     _edit_or_send(api, chat_id, text, keyboard, message_id)
@@ -1874,6 +1885,38 @@ def handle_callback(
         _show_downloads(user_id, chat_id, database, api, message_id)
     elif action == "download_retry" and len(parts) == 2:
         database.download_repository.retry(user_id, int(parts[1]))
+        _show_downloads(user_id, chat_id, database, api, message_id)
+    elif action == "download_received" and len(parts) == 2:
+        confirmed = database.download_repository.confirm_delivery_received(
+            user_id,
+            int(parts[1]),
+        )
+        _show_downloads(
+            user_id,
+            chat_id,
+            database,
+            api,
+            message_id,
+            notice=(
+                "Marked as received by your confirmation. No Telegram receipt or "
+                "playable Library reference was recorded."
+                if confirmed
+                else "This delivery can no longer be resolved this way."
+            ),
+        )
+    elif action == "download_resend" and len(parts) == 2:
+        new_job_id = database.download_repository.authorize_delivery_resend(
+            user_id,
+            int(parts[1]),
+        )
+        if new_job_id is None:
+            api.send_message(chat_id, "This delivery can no longer be resent.")
+        else:
+            api.send_message(
+                chat_id,
+                f"Resend explicitly authorized; new job #{new_job_id} may result "
+                "in a duplicate Telegram message.",
+            )
         _show_downloads(user_id, chat_id, database, api, message_id)
     elif action == "delivery" and len(parts) == 2 and parts[1] in {"copy", "forward"}:
         PersonalMusicArchive(database).set_delivery_mode(user_id, parts[1])

@@ -19,7 +19,7 @@ from bot import (
     handle_message,
 )
 from app.database.runtime import RuntimeDatabase
-from app.database.models import CatalogTrack
+from app.database.models import CatalogTrack, DownloadDeliveryAttempt
 from database import Database
 from metadata import MetadataSearchResult
 from musicbrainz import MusicBrainzError, RecordingMetadata
@@ -119,6 +119,29 @@ class BotTests(unittest.TestCase):
             )
         )
         return int(job_id)
+
+    def _create_unknown_delivery(self, source_url: str) -> tuple[int, int]:
+        repository = self.database.download_repository
+        job_id = repository.enqueue(7, source_url)
+        if job_id is None:
+            raise AssertionError("Expected the download job to be enqueued.")
+        claimed = repository.claim_next()
+        if claimed is None:
+            raise AssertionError("Expected the download job to be claimed.")
+        attempt = repository.begin_delivery(
+            7,
+            job_id,
+            7,
+            str(claimed["lease_owner"]),
+        )
+        self.assertTrue(
+            repository.mark_delivery_unknown(
+                job_id,
+                int(attempt["id"]),
+                "telegram_transport_unknown",
+            )
+        )
+        return job_id, int(attempt["id"])
 
     def test_structured_formatter_emits_only_approved_context_fields(self) -> None:
         record = logging.LogRecord(
@@ -1724,6 +1747,94 @@ class BotTests(unittest.TestCase):
         with self.assertRaisesRegex(TelegramAPIError, "did not include a result"):
             TelegramAPI("token").call("getUpdates")
 
+
+    def test_unknown_delivery_requires_explicit_resend_and_creates_new_job(self) -> None:
+        repository = self.database.download_repository
+        job_id, attempt_id = self._create_unknown_delivery(
+            "https://youtube.com/watch?v=abc123DEF_-"
+        )
+        self.assertEqual(repository.get(7, job_id)["status"], "delivery_unknown")
+        self.assertEqual(len(repository.list_for_user(7)), 1)
+
+        handle_callback(
+            {
+                "id": "show-download-history",
+                "from": {"id": 7},
+                "message": {"chat": {"id": 7, "type": "private"}, "message_id": 301},
+                "data": "downloads",
+            },
+            self.database,
+            self.api,
+        )
+        keyboard = self.api.calls[-1][1]["reply_markup"]["inline_keyboard"]
+        callback_data = {
+            button["callback_data"]
+            for row in keyboard
+            for button in row
+        }
+        self.assertIn(f"download_received:{job_id}", callback_data)
+        self.assertIn(f"download_resend:{job_id}", callback_data)
+
+        handle_callback(
+            {
+                "id": "authorize-download-resend",
+                "from": {"id": 7},
+                "message": {"chat": {"id": 7, "type": "private"}, "message_id": 301},
+                "data": f"download_resend:{job_id}",
+            },
+            self.database,
+            self.api,
+        )
+
+        jobs = repository.list_for_user(7)
+        self.assertEqual(len(jobs), 2)
+        child = next(job for job in jobs if int(job["id"]) != job_id)
+        self.assertEqual(child["retry_of_job_id"], job_id)
+        self.assertEqual(child["status"], "pending")
+        self.assertEqual(
+            repository.get(7, job_id)["resolution"],
+            "user_authorized_resend",
+        )
+        self.assertIsNone(repository.pending_receipt(job_id))
+        self.assertIn("may result in a duplicate", self.api.messages[-1][1])
+        with repository.engine.connect() as connection:
+            attempt = connection.execute(
+                select(DownloadDeliveryAttempt.attempt_status).where(
+                    DownloadDeliveryAttempt.id == attempt_id
+                )
+            ).scalar_one()
+        self.assertEqual(attempt, "resend_authorized")
+
+    def test_unknown_delivery_confirmation_does_not_forge_receipt(self) -> None:
+        repository = self.database.download_repository
+        job_id, attempt_id = self._create_unknown_delivery(
+            "https://youtube.com/watch?v=xyz123DEF_-"
+        )
+
+        handle_callback(
+            {
+                "id": "confirm-download-received",
+                "from": {"id": 7},
+                "message": {"chat": {"id": 7, "type": "private"}, "message_id": 302},
+                "data": f"download_received:{job_id}",
+            },
+            self.database,
+            self.api,
+        )
+
+        resolved = repository.get(7, job_id)
+        self.assertEqual(resolved["status"], "completed")
+        self.assertEqual(resolved["resolution"], "user_confirmed_received")
+        self.assertIsNone(repository.pending_receipt(job_id))
+        self.assertIn("No Telegram receipt", self.api.calls[-1][1]["text"])
+        with repository.engine.connect() as connection:
+            attempt = connection.execute(
+                select(DownloadDeliveryAttempt).where(
+                    DownloadDeliveryAttempt.id == attempt_id
+                )
+            ).mappings().one()
+        self.assertEqual(attempt["attempt_status"], "user_confirmed")
+        self.assertIsNone(attempt["telegram_message_id"])
 
 if __name__ == "__main__":
     unittest.main()
