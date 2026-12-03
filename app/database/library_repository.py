@@ -1,5 +1,6 @@
 """Persistence operations for the normalized personal-library schema."""
 
+from datetime import datetime, timezone
 from typing import Any
 
 from sqlalchemy import and_, case, func, or_, select, update
@@ -11,9 +12,13 @@ from app.database.models import (
     Artist,
     CatalogTrack,
     CatalogTrackArtist,
+    CatalogTrackIdentifier,
+    DownloadDeliveryAttempt,
+    DownloadJob,
     LibraryEntry,
     PlaylistItem,
     TelegramSourceReference,
+    TrackSource,
     User,
     UserPlaylist,
     UserPreference,
@@ -23,6 +28,15 @@ from app.database.models import (
     UserTrackRating,
     UserTrackTag,
 )
+from app.database.source_identity import (
+    normalize_isrc,
+    normalize_musicbrainz_recording_id,
+    provider_asset_identity,
+)
+
+
+class TrackIdentityConflictError(ValueError):
+    """Raised when durable recording or provider identities disagree."""
 
 
 class LibraryRepository:
@@ -31,6 +45,175 @@ class LibraryRepository:
 
     def close(self) -> None:
         self.engine.dispose()
+
+    @staticmethod
+    def _utcnow() -> datetime:
+        return datetime.now(timezone.utc)
+
+    @staticmethod
+    def _catalog_identifier_track(
+        connection: Any,
+        identifiers: dict[str, str],
+    ) -> int | None:
+        track_ids: set[int] = set()
+        for namespace, value in identifiers.items():
+            identifier = connection.execute(
+                select(CatalogTrackIdentifier).where(
+                    CatalogTrackIdentifier.namespace == namespace,
+                    CatalogTrackIdentifier.normalized_value == value,
+                )
+            ).mappings().first()
+            if identifier is None:
+                continue
+            if (
+                identifier["status"] != "confirmed"
+                or identifier["track_id"] is None
+            ):
+                raise TrackIdentityConflictError(
+                    "A recording identifier has an unresolved catalog conflict."
+                )
+            track_ids.add(int(identifier["track_id"]))
+        if len(track_ids) > 1:
+            raise TrackIdentityConflictError(
+                "Recording identifiers point to different catalog tracks."
+            )
+        return next(iter(track_ids), None)
+
+    def _register_catalog_identifiers(
+        self,
+        connection: Any,
+        track_id: int,
+        identifiers: dict[str, str],
+    ) -> None:
+        if not identifiers:
+            return
+        if self.engine.dialect.name == "sqlite":
+            from sqlalchemy.dialects.sqlite import insert
+        else:
+            from sqlalchemy.dialects.postgresql import insert
+
+        track = connection.execute(
+            select(CatalogTrack.isrc, CatalogTrack.musicbrainz_recording_id).where(
+                CatalogTrack.id == track_id
+            )
+        ).one()
+        updates: dict[str, str] = {}
+        column_names = {
+            "isrc": "isrc",
+            "musicbrainz_recording": "musicbrainz_recording_id",
+        }
+        normalizers = {
+            "isrc": normalize_isrc,
+            "musicbrainz_recording": normalize_musicbrainz_recording_id,
+        }
+        for namespace, value in identifiers.items():
+            column_name = column_names[namespace]
+            existing_value = getattr(track, column_name)
+            normalized_existing = normalizers[namespace](existing_value)
+            if normalized_existing is not None and normalized_existing != value:
+                raise TrackIdentityConflictError(
+                    "A catalog track already has a different recording identifier."
+                )
+            connection.execute(
+                insert(CatalogTrackIdentifier.__table__)
+                .values(
+                    namespace=namespace,
+                    normalized_value=value,
+                    track_id=track_id,
+                    status="confirmed",
+                )
+                .on_conflict_do_nothing(
+                    index_elements=["namespace", "normalized_value"]
+                )
+            )
+            registered = connection.execute(
+                select(CatalogTrackIdentifier).where(
+                    CatalogTrackIdentifier.namespace == namespace,
+                    CatalogTrackIdentifier.normalized_value == value,
+                )
+            ).mappings().one()
+            if (
+                registered["status"] != "confirmed"
+                or registered["track_id"] != track_id
+            ):
+                raise TrackIdentityConflictError(
+                    "A recording identifier is already associated with another track."
+                )
+            if existing_value != value:
+                updates[column_name] = value
+        if updates:
+            connection.execute(
+                update(CatalogTrack)
+                .where(CatalogTrack.id == track_id)
+                .values(**updates)
+            )
+
+    def _attach_provider_source(
+        self,
+        connection: Any,
+        identity: tuple[str, str, str] | None,
+        track_id: int,
+    ) -> bool:
+        if identity is None:
+            return True
+        provider, resource_type, identifier = identity
+        values = {
+            "provider": provider,
+            "resource_type": resource_type,
+            "canonical_identifier": identifier,
+            "track_id": track_id,
+            "mapping_status": "confirmed",
+        }
+        if self.engine.dialect.name == "sqlite":
+            from sqlalchemy.dialects.sqlite import insert
+        else:
+            from sqlalchemy.dialects.postgresql import insert
+        connection.execute(
+            insert(TrackSource.__table__)
+            .values(**values)
+            .on_conflict_do_nothing(
+                index_elements=[
+                    "provider",
+                    "resource_type",
+                    "canonical_identifier",
+                ]
+            )
+        )
+        source = connection.execute(
+            select(TrackSource).where(
+                TrackSource.provider == provider,
+                TrackSource.resource_type == resource_type,
+                TrackSource.canonical_identifier == identifier,
+            )
+        ).mappings().one()
+        if source["mapping_status"] == "unmapped":
+            result = connection.execute(
+                update(TrackSource)
+                .where(
+                    TrackSource.id == source["id"],
+                    TrackSource.track_id.is_(None),
+                    TrackSource.mapping_status == "unmapped",
+                )
+                .values(track_id=track_id, mapping_status="confirmed")
+            )
+            if result.rowcount == 1:
+                return True
+            source = connection.execute(
+                select(TrackSource).where(TrackSource.id == source["id"])
+            ).mappings().one()
+        if (
+            source["mapping_status"] == "confirmed"
+            and source["track_id"] is not None
+            and int(source["track_id"]) == track_id
+        ):
+            return True
+        if source["mapping_status"] == "confirmed":
+            connection.execute(
+                update(TrackSource)
+                .where(TrackSource.id == source["id"])
+                .values(track_id=None, mapping_status="conflict")
+            )
+        return False
 
     def _ensure_user(self, connection: Any, user_id: int) -> None:
         if self.engine.dialect.name == "sqlite":
@@ -101,6 +284,18 @@ class LibraryRepository:
             )
             .exists()
         )
+        mapped_youtube_id = (
+            select(TrackSource.canonical_identifier)
+            .where(
+                TrackSource.track_id == CatalogTrack.id,
+                TrackSource.provider == "youtube",
+                TrackSource.resource_type == "video",
+                TrackSource.mapping_status == "confirmed",
+            )
+            .order_by(TrackSource.id)
+            .limit(1)
+            .scalar_subquery()
+        )
         return (
             select(
                 CatalogTrack.id.label("id"),
@@ -118,6 +313,14 @@ class LibraryRepository:
                 CatalogTrack.musicbrainz_recording_id.label(
                     "musicbrainz_recording_id"
                 ),
+                func.coalesce(
+                    CatalogTrack.source_provider,
+                    case((mapped_youtube_id.is_not(None), "youtube_music")),
+                ).label("source_provider"),
+                func.coalesce(
+                    CatalogTrack.source_identifier,
+                    "https://music.youtube.com/watch?v=" + mapped_youtube_id,
+                ).label("source_identifier"),
                 CatalogTrack.duration_seconds.label("duration_seconds"),
                 CatalogTrack.release_year.label("release_year"),
                 UserTrackRating.rating.label("rating"),
@@ -297,27 +500,42 @@ class LibraryRepository:
 
             self._ensure_user(connection, user_id)
 
-            track_id = None
+            normalized_mbid = normalize_musicbrainz_recording_id(
+                musicbrainz_recording_id
+            )
+            identifiers = (
+                {"musicbrainz_recording": normalized_mbid}
+                if normalized_mbid is not None
+                else {}
+            )
+            identity_track_id = self._catalog_identifier_track(
+                connection,
+                identifiers,
+            )
+            file_track_ids: set[int] = set()
             if file_unique_id:
-                track_id = connection.execute(
-                    select(TelegramSourceReference.track_id)
-                    .where(
-                        TelegramSourceReference.telegram_file_unique_id
-                        == file_unique_id
-                    )
-                    .order_by(TelegramSourceReference.id)
-                    .limit(1)
-                ).scalar_one_or_none()
-            if track_id is None and musicbrainz_recording_id:
-                track_id = connection.execute(
-                    select(CatalogTrack.id)
-                    .where(
-                        CatalogTrack.musicbrainz_recording_id
-                        == musicbrainz_recording_id
-                    )
-                    .order_by(CatalogTrack.id)
-                    .limit(1)
-                ).scalar_one_or_none()
+                file_track_ids.update(
+                    int(track_id)
+                    for track_id in connection.execute(
+                        select(TelegramSourceReference.track_id)
+                        .distinct()
+                        .where(
+                            TelegramSourceReference.telegram_file_unique_id
+                            == file_unique_id
+                        )
+                    ).scalars()
+                )
+            if (
+                identity_track_id is not None
+                and file_track_ids
+                and identity_track_id not in file_track_ids
+            ):
+                raise TrackIdentityConflictError(
+                    "The Telegram file and recording identifier point to different tracks."
+                )
+            track_id = identity_track_id or (
+                next(iter(file_track_ids)) if len(file_track_ids) == 1 else None
+            )
 
             if track_id is None:
                 album_id = None
@@ -341,7 +559,7 @@ class LibraryRepository:
                         album_id=album_id,
                         duration_seconds=duration_seconds,
                         release_year=release_year,
-                        musicbrainz_recording_id=musicbrainz_recording_id,
+                        musicbrainz_recording_id=normalized_mbid,
                     )
                     .returning(CatalogTrack.id)
                 ).scalar_one()
@@ -364,6 +582,11 @@ class LibraryRepository:
                         )
                     )
 
+            self._register_catalog_identifiers(
+                connection,
+                int(track_id),
+                identifiers,
+            )
             was_member = connection.execute(
                 select(LibraryEntry.user_id).where(
                     LibraryEntry.user_id == user_id, LibraryEntry.track_id == track_id
@@ -802,6 +1025,7 @@ class LibraryRepository:
         provider_url: str | None = None,
         release_year: int | None = None,
         source_provider: str | None = None,
+        source_identifier: str | None = None,
     ) -> int:
         normalized_provider = source_provider or (
             "musicbrainz" if provider_url else None
@@ -810,56 +1034,101 @@ class LibraryRepository:
             not normalized_provider.strip() or len(normalized_provider) > 64
         ):
             raise ValueError("Metadata provider must contain 1 to 64 characters.")
+        normalized_mbid = normalize_musicbrainz_recording_id(
+            musicbrainz_recording_id
+        )
+        identifiers = (
+            {"musicbrainz_recording": normalized_mbid}
+            if normalized_mbid is not None
+            else {}
+        )
+        source_identity = provider_asset_identity(
+            provider_url or "",
+            normalized_provider,
+            source_identifier,
+        )
         with self.engine.begin() as connection:
             self._ensure_user(connection, user_id)
-            if musicbrainz_recording_id:
-                existing_track_id = connection.execute(
-                    select(CatalogTrack.id)
-                    .where(
-                        CatalogTrack.musicbrainz_recording_id
-                        == musicbrainz_recording_id
+            identity_track_id = self._catalog_identifier_track(
+                connection,
+                identifiers,
+            )
+            source_row = None
+            if source_identity is not None:
+                provider, resource_type, identifier = source_identity
+                source_row = connection.execute(
+                    select(TrackSource).where(
+                        TrackSource.provider == provider,
+                        TrackSource.resource_type == resource_type,
+                        TrackSource.canonical_identifier == identifier,
                     )
-                    .order_by(CatalogTrack.id)
-                    .limit(1)
-                ).scalar_one_or_none()
-                if existing_track_id is not None:
-                    member = connection.execute(
-                        select(LibraryEntry.track_id).where(
-                            LibraryEntry.user_id == user_id,
-                            LibraryEntry.track_id == existing_track_id,
-                        )
-                    ).first()
-                    if member is None:
-                        connection.execute(
-                            LibraryEntry.__table__.insert().values(
-                                user_id=user_id, track_id=existing_track_id
-                            )
-                        )
-                    return int(existing_track_id)
-            if normalized_provider and provider_url:
-                existing_track_id = connection.execute(
+                ).mappings().first()
+                if source_row is not None and source_row["mapping_status"] == "conflict":
+                    raise TrackIdentityConflictError(
+                        "This provider source has an unresolved catalog conflict."
+                    )
+
+            source_track_id = None
+            if (
+                source_row is not None
+                and source_row["mapping_status"] == "confirmed"
+            ):
+                if source_row["track_id"] is None:
+                    raise TrackIdentityConflictError(
+                        "This provider source has an unresolved catalog conflict."
+                    )
+                source_track_id = int(source_row["track_id"])
+                if (
+                    identity_track_id is not None
+                    and identity_track_id != source_track_id
+                ):
+                    raise TrackIdentityConflictError(
+                        "The provider source and recording identifier point to different tracks."
+                    )
+
+            existing_track_id = source_track_id or identity_track_id
+            if (
+                existing_track_id is None
+                and source_identity is None
+                and normalized_provider
+                and provider_url
+            ):
+                legacy_match = connection.execute(
                     select(CatalogTrack.id)
                     .where(
                         CatalogTrack.source_provider == normalized_provider,
                         CatalogTrack.source_identifier == provider_url,
                     )
                     .order_by(CatalogTrack.id)
-                    .limit(1)
-                ).scalar_one_or_none()
-                if existing_track_id is not None:
-                    member = connection.execute(
-                        select(LibraryEntry.track_id).where(
-                            LibraryEntry.user_id == user_id,
-                            LibraryEntry.track_id == existing_track_id,
+                ).scalars().all()
+                if len(legacy_match) == 1:
+                    existing_track_id = int(legacy_match[0])
+
+            if existing_track_id is not None:
+                self._register_catalog_identifiers(
+                    connection,
+                    int(existing_track_id),
+                    identifiers,
+                )
+                if not self._attach_provider_source(
+                    connection, source_identity, int(existing_track_id)
+                ):
+                    raise TrackIdentityConflictError(
+                        "The provider source is already associated with another track."
+                    )
+                member = connection.execute(
+                    select(LibraryEntry.track_id).where(
+                        LibraryEntry.user_id == user_id,
+                        LibraryEntry.track_id == existing_track_id,
+                    )
+                ).first()
+                if member is None:
+                    connection.execute(
+                        LibraryEntry.__table__.insert().values(
+                            user_id=user_id, track_id=existing_track_id
                         )
-                    ).first()
-                    if member is None:
-                        connection.execute(
-                            LibraryEntry.__table__.insert().values(
-                                user_id=user_id, track_id=existing_track_id
-                            )
-                        )
-                    return int(existing_track_id)
+                    )
+                return int(existing_track_id)
             album_id = None
             if release_title:
                 album_id = connection.execute(
@@ -880,12 +1149,23 @@ class LibraryRepository:
                     title=title.strip(),
                     album_id=album_id,
                     release_year=release_year,
-                    musicbrainz_recording_id=musicbrainz_recording_id,
+                    musicbrainz_recording_id=normalized_mbid,
                     source_provider=normalized_provider,
                     source_identifier=provider_url,
                 )
                 .returning(CatalogTrack.id)
             ).scalar_one()
+            self._register_catalog_identifiers(
+                connection,
+                int(track_id),
+                identifiers,
+            )
+            if not self._attach_provider_source(
+                connection, source_identity, int(track_id)
+            ):
+                raise TrackIdentityConflictError(
+                    "The provider source is already associated with another track."
+                )
             if performer and performer.strip():
                 artist_id = connection.execute(
                     select(Artist.id)
@@ -910,6 +1190,248 @@ class LibraryRepository:
                 )
             )
             return int(track_id)
+
+    def resolve_download_track(
+        self,
+        source_url: str,
+        *,
+        title: str,
+        performer: str | None = None,
+        duration_seconds: int | None = None,
+        isrc: str | None = None,
+        musicbrainz_recording_id: str | None = None,
+        source_provider: str | None = None,
+        source_identifier: str | None = None,
+    ) -> int:
+        normalized_title = title.strip()
+        if not normalized_title:
+            raise ValueError("Downloaded track title cannot be empty.")
+        duration = (
+            duration_seconds
+            if isinstance(duration_seconds, int)
+            and not isinstance(duration_seconds, bool)
+            and duration_seconds >= 0
+            else None
+        )
+        normalized_isrc = normalize_isrc(isrc)
+        normalized_mbid = normalize_musicbrainz_recording_id(
+            musicbrainz_recording_id
+        )
+        source_identity = provider_asset_identity(
+            source_url,
+            source_provider,
+            source_identifier,
+        )
+        identifiers: dict[str, str] = {}
+        if normalized_isrc is not None:
+            identifiers["isrc"] = normalized_isrc
+        if normalized_mbid is not None:
+            identifiers["musicbrainz_recording"] = normalized_mbid
+        with self.engine.begin() as connection:
+            identity_track_id = self._catalog_identifier_track(
+                connection,
+                identifiers,
+            )
+            source_row = None
+            if source_identity is not None:
+                provider, resource_type, identifier = source_identity
+                source_row = connection.execute(
+                    select(TrackSource).where(
+                        TrackSource.provider == provider,
+                        TrackSource.resource_type == resource_type,
+                        TrackSource.canonical_identifier == identifier,
+                    )
+                ).mappings().first()
+                if source_row is not None and source_row["mapping_status"] == "conflict":
+                    raise TrackIdentityConflictError(
+                        "This provider source has an unresolved catalog conflict."
+                    )
+
+            source_track_id = None
+            if (
+                source_row is not None
+                and source_row["mapping_status"] == "confirmed"
+            ):
+                if source_row["track_id"] is None:
+                    raise TrackIdentityConflictError(
+                        "This provider source has an unresolved catalog conflict."
+                    )
+                source_track_id = int(source_row["track_id"])
+                if (
+                    identity_track_id is not None
+                    and identity_track_id != source_track_id
+                ):
+                    raise TrackIdentityConflictError(
+                        "The provider source and recording identifier point to different tracks."
+                    )
+
+            track_id = source_track_id or identity_track_id
+            if track_id is None:
+                track_id = int(
+                    connection.execute(
+                        CatalogTrack.__table__.insert()
+                        .values(
+                            title=normalized_title,
+                            duration_seconds=duration,
+                            isrc=normalized_isrc,
+                            musicbrainz_recording_id=normalized_mbid,
+                        )
+                        .returning(CatalogTrack.id)
+                    ).scalar_one()
+                )
+                if performer and performer.strip():
+                    artist_id = connection.execute(
+                        select(Artist.id)
+                        .where(func.lower(Artist.name) == performer.strip().lower())
+                        .order_by(Artist.id)
+                        .limit(1)
+                    ).scalar_one_or_none()
+                    if artist_id is None:
+                        artist_id = connection.execute(
+                            Artist.__table__.insert()
+                            .values(name=performer.strip())
+                            .returning(Artist.id)
+                        ).scalar_one()
+                    connection.execute(
+                        CatalogTrackArtist.__table__.insert().values(
+                            track_id=track_id,
+                            artist_id=artist_id,
+                            position=0,
+                        )
+                    )
+            self._register_catalog_identifiers(
+                connection,
+                track_id,
+                identifiers,
+            )
+            if not self._attach_provider_source(
+                connection,
+                source_identity,
+                track_id,
+            ):
+                raise TrackIdentityConflictError(
+                    "The provider source is already associated with another track."
+                )
+            return track_id
+
+    def finalize_download_delivery(
+        self,
+        *,
+        user_id: int,
+        job_id: int,
+        attempt_id: int,
+        track_id: int,
+    ) -> bool:
+        now = self._utcnow()
+        with self.engine.begin() as connection:
+            job = connection.execute(
+                select(DownloadJob).where(
+                    DownloadJob.id == job_id,
+                    DownloadJob.user_id == user_id,
+                    DownloadJob.track_id == track_id,
+                )
+            ).mappings().first()
+            attempt = connection.execute(
+                select(DownloadDeliveryAttempt).where(
+                    DownloadDeliveryAttempt.id == attempt_id,
+                    DownloadDeliveryAttempt.job_id == job_id,
+                    DownloadDeliveryAttempt.user_id == user_id,
+                )
+            ).mappings().first()
+            if job is None or attempt is None:
+                return False
+            if (
+                job["status"] == "completed"
+                and attempt["attempt_status"] == "registered"
+            ):
+                return True
+            if (
+                job["status"] != "uploading"
+                or attempt["attempt_status"] != "receipt_persisted"
+            ):
+                return False
+
+            if self.engine.dialect.name == "sqlite":
+                from sqlalchemy.dialects.sqlite import insert
+            else:
+                from sqlalchemy.dialects.postgresql import insert
+            connection.execute(
+                insert(LibraryEntry.__table__)
+                .values(user_id=user_id, track_id=track_id)
+                .on_conflict_do_nothing(index_elements=["user_id", "track_id"])
+            )
+            existing_reference = connection.execute(
+                select(TelegramSourceReference.id).where(
+                    TelegramSourceReference.user_id == user_id,
+                    TelegramSourceReference.track_id == track_id,
+                    TelegramSourceReference.source_chat_id
+                    == attempt["recipient_chat_id"],
+                    TelegramSourceReference.source_message_id
+                    == attempt["telegram_message_id"],
+                )
+            ).scalar_one_or_none()
+
+            if existing_reference is None:
+                connection.execute(
+                    TelegramSourceReference.__table__.insert().values(
+                        user_id=user_id,
+                        track_id=track_id,
+                        source_chat_id=attempt["recipient_chat_id"],
+                        source_message_id=attempt["telegram_message_id"],
+                        telegram_file_id=attempt["telegram_file_id"],
+                        telegram_file_unique_id=attempt["telegram_file_unique_id"],
+                        media_type="audio",
+                        mime_type=attempt["mime_type"],
+                        original_filename=attempt["original_filename"],
+                    )
+                )
+            connection.execute(
+                update(DownloadDeliveryAttempt)
+                .where(DownloadDeliveryAttempt.id == attempt_id)
+                .values(attempt_status="registered")
+            )
+            result = connection.execute(
+                update(DownloadJob)
+                .where(
+                    DownloadJob.id == job_id,
+                    DownloadJob.user_id == user_id,
+                    DownloadJob.status == "uploading",
+                    DownloadJob.track_id == track_id,
+                )
+                .values(
+                    status="completed",
+                    progress=100,
+                    error=None,
+                    completed_at=now,
+                    updated_at=now,
+                    lease_owner=None,
+                    lease_expires_at=None,
+                    heartbeat_at=None,
+                )
+            )
+            return result.rowcount == 1
+
+    def get_track_id_for_provider_source(
+        self, user_id: int, source_url: str
+    ) -> int | None:
+        identity = provider_asset_identity(source_url)
+        if identity is None:
+            return None
+        provider, resource_type, identifier = identity
+        with self.engine.connect() as connection:
+            track_id = connection.execute(
+                select(TrackSource.track_id)
+                .join(LibraryEntry, LibraryEntry.track_id == TrackSource.track_id)
+                .where(
+                    TrackSource.provider == provider,
+                    TrackSource.resource_type == resource_type,
+                    TrackSource.canonical_identifier == identifier,
+                    TrackSource.mapping_status == "confirmed",
+                    LibraryEntry.user_id == user_id,
+                )
+                .limit(1)
+            ).scalar_one_or_none()
+            return int(track_id) if track_id is not None else None
 
     def delete_metadata_only_track(self, user_id: int, track_id: int) -> bool:
         with self.engine.begin() as connection:

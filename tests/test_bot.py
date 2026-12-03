@@ -3,6 +3,7 @@ import logging
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 from sqlalchemy import select
@@ -11,6 +12,9 @@ from bot import (
     StructuredLogFormatter,
     TelegramAPI,
     TelegramAPIError,
+    _finalize_download_receipt,
+    _prepare_download_track,
+    _register_downloaded_audio,
     handle_callback,
     handle_message,
 )
@@ -19,6 +23,8 @@ from app.database.models import CatalogTrack
 from database import Database
 from metadata import MetadataSearchResult
 from musicbrainz import MusicBrainzError, RecordingMetadata
+from app.integrations.downloader import DownloadedAudio
+from app.services.download_service import DownloadService
 
 
 class FakeTelegramAPI:
@@ -52,6 +58,67 @@ class BotTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.database.library_repository.close()
         self.directory.cleanup()
+
+    def _process_fake_download(
+        self,
+        api: Any,
+        source_url: str,
+        *,
+        track_id: int | None = None,
+        title: str = "Downloaded track",
+        artist: str = "Downloaded artist",
+    ) -> int:
+        class FakeDownloader:
+            def download_with_metadata(self, _url, output_dir, _progress):
+                path = output_dir / "downloaded.webm"
+                path.write_bytes(b"source")
+                return DownloadedAudio(
+                    path,
+                    {
+                        "title": title,
+                        "artist": artist,
+                        "duration_seconds": 120,
+                        "source_provider": "Youtube",
+                        "source_id": "abc123DEF_-",
+                    },
+                )
+
+        class FakeProcessor:
+            def convert(self, input_path, output_path, *, format="mp3"):
+                output_path.parent.mkdir(parents=True, exist_ok=True)
+                output_path.write_bytes(input_path.read_bytes())
+                return output_path
+
+        repository = self.database.download_repository
+        job_id = repository.enqueue(7, source_url, track_id=track_id)
+        self.assertIsNotNone(job_id)
+        service = DownloadService(repository, FakeDownloader(), FakeProcessor())
+        self.assertTrue(
+            service.process_next(
+                lambda converted, job: _register_downloaded_audio(
+                    self.database,
+                    api,
+                    converted,
+                    job,
+                ),
+                prepare=lambda converted, job: _prepare_download_track(
+                    self.database,
+                    converted,
+                    job,
+                ),
+                begin_delivery=lambda job: repository.begin_delivery(
+                    7,
+                    int(job["id"]),
+                    7,
+                    str(job["lease_owner"]),
+                ),
+                finalize_delivery=lambda job: _finalize_download_receipt(
+                    self.database,
+                    job,
+                ),
+            )
+        )
+        return int(job_id)
 
     def test_structured_formatter_emits_only_approved_context_fields(self) -> None:
         record = logging.LogRecord(
@@ -1014,6 +1081,86 @@ class BotTests(unittest.TestCase):
         rows = self.database.list_metadata_only_tracks(7)
         self.assertEqual(rows[0]["title"], "Second result")
         self.assertIsNone(rows[0]["musicbrainz_recording_id"])
+
+    def test_downloaded_youtube_audio_becomes_playable_metadata_track(self) -> None:
+        repository = self.database.library_repository
+        track_id = repository.create_metadata_only_track(
+            7,
+            "Downloaded Track",
+            "Artist",
+            provider_url="https://music.youtube.com/watch?v=abc123DEF_-",
+            source_provider="youtube_music",
+        )
+        api = MagicMock()
+        api.send_audio.return_value = {
+            "message_id": 901,
+            "audio": {
+                "file_id": "telegram-file-id",
+                "file_unique_id": "telegram-file-unique-id",
+                "file_name": "downloaded-track.mp3",
+                "mime_type": "audio/mpeg",
+                "duration": 215,
+            },
+        }
+
+        job_id = self._process_fake_download(
+            api,
+            "https://music.youtube.com/watch?v=abc123DEF_-",
+            track_id=track_id,
+            title="Downloaded Track",
+            artist="Artist",
+        )
+
+        reference = repository.get_available_message_reference(7, track_id)
+        self.assertEqual(reference["source_message_id"], 901)
+        self.assertEqual(reference["telegram_file_id"], "telegram-file-id")
+        self.assertEqual(
+            reference["telegram_file_unique_id"],
+            "telegram-file-unique-id",
+        )
+        self.assertEqual(repository.list_metadata_only_tracks(7), [])
+        self.assertEqual(
+            self.database.download_repository.get(7, job_id)["track_id"],
+            track_id,
+        )
+        api.send_audio.assert_called_once()
+        sent_audio_path = api.send_audio.call_args.args[1]
+        self.assertEqual(sent_audio_path.name, "downloaded.mp3")
+        self.assertEqual(sent_audio_path.parent.name, "processed")
+
+    def test_unlinked_download_is_saved_to_personal_library(self) -> None:
+        api = MagicMock()
+        api.send_audio.return_value = {
+            "message_id": 902,
+            "audio": {
+                "file_id": "download-file-id",
+                "file_unique_id": "download-file-unique-id",
+                "file_name": "downloaded.mp3",
+                "mime_type": "audio/mpeg",
+                "duration": 120,
+            },
+        }
+
+        job_id = self._process_fake_download(
+            api,
+            "https://youtube.com/watch?v=abc123DEF_-",
+            title="Downloaded song",
+            artist="Downloaded artist",
+        )
+
+        tracks = self.database.list_library(7, 10)
+        self.assertEqual(len(tracks), 1)
+        self.assertEqual(tracks[0]["title"], "Downloaded song")
+        self.assertEqual(
+            self.database.download_repository.get(7, job_id)["track_id"],
+            tracks[0]["id"],
+        )
+        reference = self.database.library_repository.get_available_message_reference(
+            7,
+            tracks[0]["id"],
+        )
+        self.assertEqual(reference["source_message_id"], 902)
+        self.assertEqual(reference["telegram_file_unique_id"], "download-file-unique-id")
 
     def test_collection_delivery_is_limited_to_twenty_tracks(self) -> None:
         playlist_id = self.database.list_playlists(7)[0]["id"]

@@ -17,6 +17,7 @@ from sqlalchemy import (
     false,
     func,
     true,
+    text,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -177,6 +178,92 @@ class CatalogTrack(Base):
     cover_art_url: Mapped[str | None] = mapped_column(String(2048))
     source_provider: Mapped[str | None] = mapped_column(String(64))
     source_identifier: Mapped[str | None] = mapped_column(String(255))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.current_timestamp(),
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.current_timestamp(),
+        onupdate=func.current_timestamp(),
+    )
+
+
+class CatalogTrackIdentifier(Base):
+    __tablename__ = "catalog_track_identifiers"
+    __table_args__ = (
+        UniqueConstraint(
+            "namespace",
+            "normalized_value",
+            name="uq_catalog_track_identifier",
+        ),
+        CheckConstraint(
+            "namespace IN ('isrc', 'musicbrainz_recording')",
+            name="ck_catalog_track_identifier_namespace",
+        ),
+        CheckConstraint(
+            "status IN ('confirmed', 'conflict')",
+            name="ck_catalog_track_identifier_status",
+        ),
+        CheckConstraint(
+            "(status = 'confirmed' AND track_id IS NOT NULL) OR "
+            "(status = 'conflict' AND track_id IS NULL)",
+            name="ck_catalog_track_identifier_mapping",
+        ),
+        CheckConstraint(
+            "length(trim(normalized_value)) > 0",
+            name="ck_catalog_track_identifier_value",
+        ),
+        Index("ix_catalog_track_identifiers_track", "track_id"),
+    )
+
+    id: Mapped[int] = mapped_column(ID_TYPE, primary_key=True, autoincrement=True)
+    namespace: Mapped[str] = mapped_column(String(32), nullable=False)
+    normalized_value: Mapped[str] = mapped_column(String(64), nullable=False)
+    track_id: Mapped[int | None] = mapped_column(
+        ID_TYPE, ForeignKey("catalog_tracks.id", ondelete="CASCADE")
+    )
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.current_timestamp(),
+    )
+
+
+class TrackSource(Base):
+    __tablename__ = "track_sources"
+    __table_args__ = (
+        UniqueConstraint(
+            "provider",
+            "resource_type",
+            "canonical_identifier",
+            name="uq_track_source_identity",
+        ),
+        CheckConstraint(
+            "mapping_status IN ('unmapped', 'confirmed', 'conflict')",
+            name="ck_track_source_mapping_status",
+        ),
+        CheckConstraint(
+            "length(trim(provider)) > 0 AND length(trim(resource_type)) > 0 "
+            "AND length(trim(canonical_identifier)) > 0",
+            name="ck_track_source_identity_nonempty",
+        ),
+        Index("ix_track_sources_track", "track_id"),
+    )
+
+    id: Mapped[int] = mapped_column(ID_TYPE, primary_key=True, autoincrement=True)
+    provider: Mapped[str] = mapped_column(String(64), nullable=False)
+    resource_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    canonical_identifier: Mapped[str] = mapped_column(String(255), nullable=False)
+    track_id: Mapped[int | None] = mapped_column(
+        ID_TYPE, ForeignKey("catalog_tracks.id", ondelete="SET NULL")
+    )
+    mapping_status: Mapped[str] = mapped_column(
+        String(16), nullable=False, server_default="unmapped"
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
@@ -550,7 +637,7 @@ class DownloadJob(Base):
     __table_args__ = (
         CheckConstraint(
             "status IN ('pending', 'processing', 'converting', 'uploading', "
-            "'completed', 'failed', 'cancelled')",
+            "'delivery_unknown', 'completed', 'failed', 'cancelled')",
             name="ck_download_jobs_status",
         ),
         CheckConstraint(
@@ -564,6 +651,20 @@ class DownloadJob(Base):
         Index("ix_download_jobs_status_created", "status", "created_at"),
         Index("ix_download_jobs_user_status", "user_id", "status"),
         Index("ix_download_jobs_batch", "batch_id"),
+        Index(
+            "uq_download_jobs_active_source",
+            "user_id",
+            "source_hash",
+            unique=True,
+            sqlite_where=text(
+                "status IN ('pending', 'processing', 'converting', "
+                "'uploading', 'delivery_unknown')"
+            ),
+            postgresql_where=text(
+                "status IN ('pending', 'processing', 'converting', "
+                "'uploading', 'delivery_unknown')"
+            ),
+        ),
     )
 
     id: Mapped[int] = mapped_column(ID_TYPE, primary_key=True, autoincrement=True)
@@ -578,6 +679,7 @@ class DownloadJob(Base):
     )
     batch_id: Mapped[str | None] = mapped_column(String(64))
     source_url: Mapped[str] = mapped_column(Text, nullable=False)
+    source_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     status: Mapped[str] = mapped_column(
         String(16),
         nullable=False,
@@ -604,12 +706,64 @@ class DownloadJob(Base):
     )
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    retry_of_job_id: Mapped[int | None] = mapped_column(
+        ID_TYPE, ForeignKey("download_jobs.id", ondelete="SET NULL")
+    )
+    lease_owner: Mapped[str | None] = mapped_column(String(128))
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    resolution: Mapped[str | None] = mapped_column(String(32))
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
         server_default=func.current_timestamp(),
         onupdate=func.current_timestamp(),
     )
+
+
+class DownloadDeliveryAttempt(Base):
+    __tablename__ = "download_delivery_attempts"
+    __table_args__ = (
+        UniqueConstraint("job_id", "attempt_number", name="uq_delivery_attempt_number"),
+        UniqueConstraint(
+            "recipient_chat_id",
+            "telegram_message_id",
+            name="uq_delivery_chat_message",
+        ),
+        CheckConstraint("attempt_number > 0", name="ck_delivery_attempt_number"),
+        CheckConstraint(
+            "attempt_status IN ('sending', 'receipt_persisted', 'rejected', "
+            "'unknown', 'user_confirmed', 'resend_authorized', 'registered')",
+            name="ck_delivery_attempt_status",
+        ),
+        CheckConstraint(
+            "outcome IN ('unknown', 'confirmed', 'rejected')",
+            name="ck_delivery_attempt_outcome",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(ID_TYPE, primary_key=True, autoincrement=True)
+    job_id: Mapped[int] = mapped_column(
+        ID_TYPE, ForeignKey("download_jobs.id", ondelete="CASCADE"), nullable=False
+    )
+    user_id: Mapped[int] = mapped_column(
+        ID_TYPE, ForeignKey("users.telegram_user_id", ondelete="CASCADE"), nullable=False
+    )
+    attempt_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    recipient_chat_id: Mapped[int] = mapped_column(ID_TYPE, nullable=False)
+    telegram_message_id: Mapped[int | None] = mapped_column(ID_TYPE)
+    telegram_file_id: Mapped[str | None] = mapped_column(Text)
+    telegram_file_unique_id: Mapped[str | None] = mapped_column(Text)
+    mime_type: Mapped[str | None] = mapped_column(String(255))
+    original_filename: Mapped[str | None] = mapped_column(Text)
+    attempt_status: Mapped[str] = mapped_column(String(24), nullable=False)
+    outcome: Mapped[str] = mapped_column(String(16), nullable=False)
+    error_classification: Mapped[str | None] = mapped_column(String(64))
+    started_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.current_timestamp()
+    )
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class LegacyImportMap(Base):

@@ -46,7 +46,7 @@ class YouTubeMusicProvider:
             title = item.get("title")
             if (
                 not isinstance(video_id, str)
-                or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", video_id)
+                or not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id)
                 or not isinstance(title, str)
                 or not title.strip()
                 or video_id in seen_ids

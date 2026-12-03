@@ -30,17 +30,17 @@ class YouTubeMusicProviderTests(unittest.TestCase):
             [
                 {"videoId": "invalid id", "title": "Invalid"},
                 {
-                    "videoId": "video-id",
+                    "videoId": "abc123DEF_-",
                     "title": " Track ",
                     "artists": [{"name": "Artist"}, {"name": "Guest"}],
                     "album": {"name": "Album"},
                     "year": "2024",
                 },
                 {
-                    "videoId": "video-id",
+                    "videoId": "abc123DEF_-",
                     "title": "Duplicate",
                 },
-                {"videoId": "second-id", "title": "Second"},
+                {"videoId": "xyz123DEF_-", "title": "Second"},
             ]
         )
 
@@ -53,10 +53,10 @@ class YouTubeMusicProviderTests(unittest.TestCase):
         self.assertEqual(results[0].release_title, "Album")
         self.assertEqual(results[0].release_year, 2024)
         self.assertEqual(results[0].provider, "youtube_music")
-        self.assertEqual(results[0].identifier, "video-id")
+        self.assertEqual(results[0].identifier, "abc123DEF_-")
         self.assertEqual(
             results[0].provider_url,
-            "https://music.youtube.com/watch?v=video-id",
+            "https://music.youtube.com/watch?v=abc123DEF_-",
         )
 
     def test_invalid_queries_do_not_call_provider(self) -> None:

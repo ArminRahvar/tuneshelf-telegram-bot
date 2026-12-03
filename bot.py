@@ -154,15 +154,28 @@ class TelegramAPI:
         try:
             with urlopen(request, timeout=120) as response:
                 result = json.loads(response.read())
-        except (HTTPError, URLError, TimeoutError):
+        except HTTPError as error:
+            code = error.code if 400 <= error.code < 500 else None
+            raise TelegramAPIError(
+                "Telegram rejected the request"
+                if code is not None
+                else "Telegram transport failed",
+                error_code=code,
+            ) from None
+        except (URLError, TimeoutError):
             raise TelegramAPIError("Telegram transport failed") from None
         except (json.JSONDecodeError, UnicodeDecodeError):
             raise TelegramAPIError("Telegram returned an invalid JSON response") from None
-        if not isinstance(result, dict) or result.get("ok") is not True:
+        if not isinstance(result, dict):
+            raise TelegramAPIError("Telegram returned an invalid sendAudio response")
+        if result.get("ok") is not True:
             raise TelegramAPIError(
-                result.get("description", "Telegram API request failed")
-                if isinstance(result, dict)
-                else "Telegram API request failed"
+                result.get("description", "Telegram API request failed"),
+                error_code=(
+                    result.get("error_code")
+                    if isinstance(result.get("error_code"), int)
+                    else None
+                ),
             )
         if not isinstance(result.get("result"), dict):
             raise TelegramAPIError("Telegram returned an invalid sendAudio response")
@@ -2270,6 +2283,175 @@ def handle_callback(
         _show_home(api, chat_id, message_id, "That menu action is no longer available.")
 
 
+def _register_downloaded_audio(
+    database: RuntimeDatabase,
+    api: TelegramAPI,
+    converted: Path,
+    job: dict[str, Any],
+) -> None:
+    user_id = int(job["user_id"])
+    track_id = int(job["track_id"])
+    attempt = job.get("delivery_attempt")
+    if not isinstance(attempt, dict):
+        raise RuntimeError("The Telegram delivery attempt was not initialized.")
+    track = (
+        database.library_repository.get_track(user_id, track_id)
+        if track_id
+        else None
+    )
+    metadata = job.get("download_metadata")
+    downloaded = metadata if isinstance(metadata, dict) else {}
+    title_value = downloaded.get("title")
+    title = (
+        str(track["title"])
+        if track is not None
+        else title_value.strip()
+        if isinstance(title_value, str) and title_value.strip()
+        else converted.stem.strip()
+    )
+    if not title:
+        raise RuntimeError("Downloaded audio has no usable title.")
+    performer = (
+        str(track["performer"])
+        if track and track.get("performer")
+        else downloaded.get("artist")
+        if isinstance(downloaded.get("artist"), str)
+        else None
+    )
+    try:
+        result = api.send_audio(user_id, converted, title, performer)
+    except TelegramAPIError as error:
+        classification = (
+            f"telegram_rejected_{error.error_code}"
+            if error.error_code is not None
+            else "telegram_transport_unknown"
+        )
+        if error.error_code is not None:
+            database.download_repository.mark_delivery_rejected(
+                int(job["id"]),
+                int(attempt["id"]),
+                classification,
+            )
+        else:
+            database.download_repository.mark_delivery_unknown(
+                int(job["id"]),
+                int(attempt["id"]),
+                classification,
+            )
+        raise
+
+    message_id = result.get("message_id")
+    audio = result.get("audio")
+    if (
+        not isinstance(message_id, int)
+        or isinstance(message_id, bool)
+        or message_id < 1
+        or not isinstance(audio, dict)
+    ):
+        raise TelegramAPIError("Telegram returned incomplete sent-audio details")
+
+    telegram_file_id = audio.get("file_id")
+    file_unique_id = audio.get("file_unique_id")
+    mime_type = audio.get("mime_type")
+    original_filename = audio.get("file_name")
+    if not isinstance(telegram_file_id, str):
+        telegram_file_id = None
+    if not isinstance(file_unique_id, str):
+        file_unique_id = None
+    if not isinstance(mime_type, str):
+        mime_type = None
+    if not isinstance(original_filename, str):
+        original_filename = converted.name
+    persisted = database.download_repository.persist_delivery_receipt(
+        int(attempt["id"]),
+        int(attempt["recipient_chat_id"]),
+        message_id,
+        telegram_file_id,
+        file_unique_id,
+        mime_type,
+        original_filename,
+    )
+    if not persisted:
+        raise RuntimeError("The Telegram receipt could not be persisted.")
+    if not database.library_repository.finalize_download_delivery(
+        user_id=user_id,
+        job_id=int(job["id"]),
+        attempt_id=int(attempt["id"]),
+        track_id=track_id,
+    ):
+        raise RuntimeError("The Telegram receipt is saved but Library finalization failed.")
+
+
+def _prepare_download_track(
+    database: RuntimeDatabase,
+    converted: Path,
+    job: dict[str, Any],
+) -> None:
+    metadata = job.get("download_metadata")
+    downloaded = metadata if isinstance(metadata, dict) else {}
+    title_value = downloaded.get("title")
+    title = (
+        title_value.strip()
+        if isinstance(title_value, str) and title_value.strip()
+        else converted.stem.strip()
+    )
+    performer_value = downloaded.get("artist")
+    track_id = database.library_repository.resolve_download_track(
+        str(job["source_url"]),
+        title=title,
+        performer=performer_value if isinstance(performer_value, str) else None,
+        duration_seconds=(
+            downloaded.get("duration_seconds")
+            if isinstance(downloaded.get("duration_seconds"), int)
+            and not isinstance(downloaded.get("duration_seconds"), bool)
+            else None
+        ),
+        isrc=downloaded.get("isrc")
+        if isinstance(downloaded.get("isrc"), str)
+        else None,
+        musicbrainz_recording_id=(
+            downloaded.get("musicbrainz_recording_id")
+            if isinstance(downloaded.get("musicbrainz_recording_id"), str)
+            else None
+        ),
+        source_provider=(
+            downloaded.get("source_provider")
+            if isinstance(downloaded.get("source_provider"), str)
+            else None
+        ),
+        source_identifier=(
+            downloaded.get("source_id")
+            if isinstance(downloaded.get("source_id"), str)
+            else None
+        ),
+    )
+    linked_track_id = job.get("track_id")
+    if linked_track_id is not None and int(linked_track_id) != track_id:
+        raise RuntimeError("Downloaded source conflicts with the selected catalog track.")
+    if not database.download_repository.link_track(
+        int(job["id"]),
+        track_id,
+        str(job["lease_owner"]),
+    ):
+        raise RuntimeError("The download job could not be linked to its catalog track.")
+    job["track_id"] = track_id
+
+
+def _finalize_download_receipt(
+    database: RuntimeDatabase,
+    job: dict[str, Any],
+) -> bool:
+    attempt = job.get("delivery_attempt")
+    if not isinstance(attempt, dict) or job.get("track_id") is None:
+        return False
+    return database.library_repository.finalize_download_delivery(
+        user_id=int(job["user_id"]),
+        job_id=int(job["id"]),
+        attempt_id=int(attempt["id"]),
+        track_id=int(job["track_id"]),
+    )
+
+
 def _start_download_worker(
     database: RuntimeDatabase, api: TelegramAPI
 ) -> tuple[threading.Thread, threading.Event]:
@@ -2280,34 +2462,33 @@ def _start_download_worker(
     )
     stop_event = threading.Event()
 
-    def consume_audio(converted: Path, job: dict[str, Any]) -> None:
-        track_id = job.get("track_id")
-        track = (
-            database.library_repository.get_track(
-                int(job["user_id"]),
-                int(track_id),
-            )
-            if track_id is not None
-            else None
-        )
-        title = str(track["title"]) if track else converted.stem
-        performer = (
-            str(track["performer"])
-            if track and track.get("performer")
-            else None
-        )
-        api.send_audio(
-            int(job["user_id"]),
-            converted,
-            title,
-            performer,
-        )
-
     def worker_loop() -> None:
         LOGGER.info("Download worker started")
         while not stop_event.is_set():
             try:
-                service.process_next(consume_audio)
+                service.process_next(
+                    lambda converted, job: _register_downloaded_audio(
+                        database,
+                        api,
+                        converted,
+                        job,
+                    ),
+                    prepare=lambda converted, job: _prepare_download_track(
+                        database,
+                        converted,
+                        job,
+                    ),
+                    begin_delivery=lambda job: database.download_repository.begin_delivery(
+                        int(job["user_id"]),
+                        int(job["id"]),
+                        int(job["user_id"]),
+                        str(job["lease_owner"]),
+                    ),
+                    finalize_delivery=lambda job: _finalize_download_receipt(
+                        database,
+                        job,
+                    ),
+                )
             except Exception as error:
                 LOGGER.error(
                     "Download worker operation failed",

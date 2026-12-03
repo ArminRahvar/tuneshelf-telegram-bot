@@ -1,6 +1,7 @@
 """Interfaces and subprocess adapters for downloading authorized media."""
 
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 import shutil
@@ -8,7 +9,12 @@ import subprocess
 
 
 class AudioDownloader(Protocol):
-    def download(self, url: str, output_dir: Path, progress: Callable[[int], None]) -> Path:
+    def download(
+        self,
+        url: str,
+        output_dir: Path,
+        progress: Callable[[int], bool | None],
+    ) -> Path:
         ...
 
 
@@ -23,8 +29,31 @@ class AudioProcessor(Protocol):
         ...
 
 
+class DownloadCancelledError(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class DownloadedAudio:
+    path: Path
+    metadata: dict[str, object]
+
+
 class YtDlpDownloader:
-    def download(self, url: str, output_dir: Path, progress: Callable[[int], None]) -> Path:
+    def download(
+        self,
+        url: str,
+        output_dir: Path,
+        progress: Callable[[int], bool | None],
+    ) -> Path:
+        return self.download_with_metadata(url, output_dir, progress).path
+
+    def download_with_metadata(
+        self,
+        url: str,
+        output_dir: Path,
+        progress: Callable[[int], bool | None],
+    ) -> DownloadedAudio:
         try:
             import yt_dlp
         except ImportError as exc:
@@ -36,7 +65,8 @@ class YtDlpDownloader:
             downloaded = update.get("downloaded_bytes")
             total = update.get("total_bytes") or update.get("total_bytes_estimate")
             if downloaded is not None and total:
-                progress(max(0, min(100, int(downloaded * 100 / total))))
+                if progress(max(0, min(100, int(downloaded * 100 / total)))) is False:
+                    raise DownloadCancelledError("Download was cancelled.")
 
         options = {
             "format": "bestaudio/best",
@@ -48,11 +78,27 @@ class YtDlpDownloader:
         }
         with yt_dlp.YoutubeDL(options) as client:
             result = client.extract_info(url, download=True)
+        if not isinstance(result, dict):
+            raise RuntimeError("yt-dlp returned no media information")
         requested = (result or {}).get("requested_downloads") or []
         if requested and requested[0].get("filepath"):
-            return Path(requested[0]["filepath"])
-        prepared = client.prepare_filename(result)
-        return Path(prepared)
+            path = Path(requested[0]["filepath"])
+        else:
+            path = Path(client.prepare_filename(result))
+        artist = result.get("artist") or result.get("creator") or result.get("uploader")
+        metadata: dict[str, object] = {
+            "title": result.get("track") or result.get("title") or path.stem,
+            "artist": artist,
+            "duration_seconds": result.get("duration"),
+            "isrc": result.get("isrc"),
+            "musicbrainz_recording_id": (
+                result.get("musicbrainz_trackid")
+                or result.get("musicbrainz_recordingid")
+            ),
+            "source_id": result.get("id"),
+            "source_provider": result.get("extractor_key"),
+        }
+        return DownloadedAudio(path, metadata)
 
 
 class FFmpegProcessor:

@@ -41,6 +41,7 @@ from app.database.models import (
     UserTrackRating,
     UserTrackTag,
 )
+from app.database.source_identity import source_hash
 from app.database.runtime import RuntimeDatabase
 import bot
 from database import Database
@@ -59,11 +60,18 @@ class SQLiteToPostgreSQLMigrationTests(unittest.TestCase):
                 "Set MIGRATION_TEST_POSTGRES_URL to a disposable PostgreSQL test database."
             )
         parsed_url = make_url(MIGRATION_TEST_URL)
-        if parsed_url.get_backend_name() not in {"postgresql", "postgres"}:
-            raise ValueError("MIGRATION_TEST_POSTGRES_URL must use PostgreSQL.")
-        if "test" not in (parsed_url.database or "").lower():
+        if (
+            parsed_url.get_backend_name() not in {"postgresql", "postgres"}
+            or parsed_url.host not in {"localhost", "127.0.0.1"}
+            or parsed_url.username != "armin"
+            or parsed_url.port not in {None, 5432}
+        ):
             raise ValueError(
-                "Migration integration tests require a database name containing 'test'."
+                "MIGRATION_TEST_POSTGRES_URL must use local PostgreSQL as armin."
+            )
+        if parsed_url.database != "tuneshelf_migration_test":
+            raise ValueError(
+                "Migration integration tests require tuneshelf_migration_test."
             )
         cls.database_url = MIGRATION_TEST_URL
 
@@ -298,6 +306,7 @@ class SQLiteToPostgreSQLMigrationTests(unittest.TestCase):
                         "user_id": 11,
                         "track_id": 701,
                         "source_url": "https://example.invalid/failed",
+                        "source_hash": source_hash("https://example.invalid/failed"),
                         "status": "failed",
                         "progress": 35,
                         "error": "fixture failure",
@@ -313,6 +322,7 @@ class SQLiteToPostgreSQLMigrationTests(unittest.TestCase):
                         "user_id": 22,
                         "track_id": 702,
                         "source_url": "https://example.invalid/completed",
+                        "source_hash": source_hash("https://example.invalid/completed"),
                         "status": "completed",
                         "progress": 100,
                         "error": None,

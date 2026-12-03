@@ -5,6 +5,7 @@ from datetime import date, datetime, timezone
 import hashlib
 import json
 import os
+import warnings
 from pathlib import Path
 from typing import Any
 
@@ -25,12 +26,20 @@ from sqlalchemy.engine.url import make_url
 from sqlalchemy.pool import NullPool
 
 from app.database.engine import create_database_engine
+from app.database.source_identity import (
+    ProviderIdentityValidationError,
+    normalize_isrc,
+    normalize_musicbrainz_recording_id,
+    provider_asset_identity,
+    source_hash,
+)
 from app.database.models import (
     Album,
     ArchiveAsset,
     Artist,
     Base,
     CatalogTrack,
+    CatalogTrackIdentifier,
     CatalogTrackArtist,
     LegacyImportMap,
     LegacyImportSource,
@@ -55,8 +64,10 @@ SOURCE_TABLES = {
     "artists",
     "catalog_track_artists",
     "catalog_track_genres",
+    "catalog_track_identifiers",
     "catalog_tracks",
     "download_jobs",
+    "download_delivery_attempts",
     "genres",
     "legacy_import_maps",
     "legacy_import_sources",
@@ -71,6 +82,7 @@ SOURCE_TABLES = {
     "telegram_message_references",
     "telegram_source_references",
     "track_tags",
+    "track_sources",
     "tracks",
     "user_settings",
     "user_interaction_states",
@@ -94,6 +106,13 @@ SOURCE_COLUMNS = {
         "title",
         "media_type",
         "added_at",
+    },
+    "catalog_track_identifiers": {
+        "id",
+        "namespace",
+        "normalized_value",
+        "track_id",
+        "status",
     },
     "metadata_only_tracks": {"id", "owner_user_id", "title", "created_at"},
     "tags": {"id", "owner_user_id", "name", "created_at"},
@@ -140,6 +159,8 @@ NORMALIZED_IMPORT_ORDER = (
     "artists",
     "genres",
     "catalog_tracks",
+    "catalog_track_identifiers",
+    "track_sources",
     "catalog_track_artists",
     "catalog_track_genres",
     "user_playlists",
@@ -154,6 +175,7 @@ NORMALIZED_IMPORT_ORDER = (
     "telegram_source_references",
     "archive_assets",
     "download_jobs",
+    "download_delivery_attempts",
     "pending_track_submissions",
     "pending_tracks",
     "user_interaction_states",
@@ -499,15 +521,58 @@ def _validate_snapshot(snapshot: LegacySnapshot) -> dict[str, Any]:
     }
 
 
+def _validated_catalog_track_id(value: Any) -> int:
+    if type(value) is not int or value <= 0:
+        raise ValueError("Catalog track IDs must be positive integers.")
+    return value
+
+
+def _snapshot_catalog_identifier_claims(
+    snapshot: LegacySnapshot,
+) -> defaultdict[tuple[str, str], set[int]]:
+    track_ids: defaultdict[tuple[str, str], set[int]] = defaultdict(set)
+    for row in snapshot.tables.get("catalog_tracks", []):
+        track_id = _validated_catalog_track_id(row.get("id"))
+        isrc = normalize_isrc(_value(row, "isrc"))
+        mbid = normalize_musicbrainz_recording_id(
+            _value(row, "musicbrainz_recording_id")
+        )
+        if isrc is not None:
+            track_ids[("isrc", isrc)].add(track_id)
+        if mbid is not None:
+            track_ids[("musicbrainz_recording", mbid)].add(track_id)
+    return track_ids
+
+
 def _validate_normalized_snapshot(snapshot: LegacySnapshot) -> set[int]:
     tables = snapshot.tables
     normalized_user_ids = {
         int(row["telegram_user_id"])
         for row in tables.get("users", [])
     }
-    catalog_tracks = {
-        int(row["id"]): row for row in tables.get("catalog_tracks", [])
-    }
+    identifier_claims = _snapshot_catalog_identifier_claims(snapshot)
+    catalog_tracks: dict[int, dict[str, Any]] = {}
+    for row in tables.get("catalog_tracks", []):
+        track_id = _validated_catalog_track_id(row.get("id"))
+        if track_id in catalog_tracks:
+            raise ValueError("Catalog tracks contain duplicate IDs.")
+        catalog_tracks[track_id] = row
+    for row in tables.get("track_sources", []):
+        mapping_status = _value(row, "mapping_status")
+        if mapping_status not in {"unmapped", "confirmed", "conflict"}:
+            raise ValueError("A track source has an unsupported mapping status.")
+        track_id = _value(row, "track_id")
+        if track_id is not None:
+            track_id = _validated_catalog_track_id(track_id)
+            if track_id not in catalog_tracks:
+                raise ValueError("A track source refers to a missing catalog track.")
+        if mapping_status == "confirmed":
+            if track_id is None:
+                raise ValueError("A confirmed track source has no catalog track.")
+        elif track_id is not None:
+            raise ValueError(
+                "An unmapped or conflicting track source has a catalog track."
+            )
     albums = {int(row["id"]) for row in tables.get("albums", [])}
     artists = {int(row["id"]) for row in tables.get("artists", [])}
     genres_by_id = {
@@ -517,7 +582,7 @@ def _validate_normalized_snapshot(snapshot: LegacySnapshot) -> set[int]:
         int(row["id"]): row for row in tables.get("user_playlists", [])
     }
     libraries = {
-        (int(row["user_id"]), int(row["track_id"]))
+        (int(row["user_id"]), _validated_catalog_track_id(row.get("track_id")))
         for row in tables.get("library_entries", [])
     }
     tags = {
@@ -552,9 +617,44 @@ def _validate_normalized_snapshot(snapshot: LegacySnapshot) -> set[int]:
         if album_id is not None and int(album_id) not in albums:
             raise ValueError("A catalog track refers to a missing album.")
 
+    identifier_keys: set[tuple[str, str]] = set()
+    for row in tables.get("catalog_track_identifiers", []):
+        namespace = str(row["namespace"])
+        value = str(row["normalized_value"])
+        track_id = _value(row, "track_id")
+        status = str(row["status"])
+        normalizer = {
+            "isrc": normalize_isrc,
+            "musicbrainz_recording": normalize_musicbrainz_recording_id,
+        }.get(namespace)
+        if normalizer is None or normalizer(value) != value:
+            raise ValueError("A catalog recording identifier is invalid or noncanonical.")
+        key = (namespace, value)
+        if key in identifier_keys:
+            raise ValueError("Catalog recording identifiers contain duplicate keys.")
+        identifier_keys.add(key)
+        if status == "confirmed":
+            if track_id is None:
+                raise ValueError("A confirmed recording identifier has no valid track.")
+            if _validated_catalog_track_id(track_id) not in catalog_tracks:
+                raise ValueError("A confirmed recording identifier has no valid track.")
+            if len(identifier_claims.get(key, set())) > 1:
+                raise ValueError(
+                    "A confirmed recording identifier cannot map to multiple Tracks."
+                )
+        elif status == "conflict":
+            if track_id is not None:
+                raise ValueError("A conflicting recording identifier has a track.")
+            if len(identifier_claims.get(key, set())) < 2:
+                raise ValueError(
+                    "A conflicting recording identifier requires multiple Track claims."
+                )
+        else:
+            raise ValueError("A catalog recording identifier has an invalid status.")
+
     for row in tables.get("catalog_track_artists", []):
         if (
-            int(row["track_id"]) not in catalog_tracks
+            _validated_catalog_track_id(row.get("track_id")) not in catalog_tracks
             or int(row["artist_id"]) not in artists
         ):
             raise ValueError("A catalog artist association refers to a missing row.")
@@ -563,7 +663,7 @@ def _validate_normalized_snapshot(snapshot: LegacySnapshot) -> set[int]:
 
     for row in tables.get("catalog_track_genres", []):
         if (
-            int(row["track_id"]) not in catalog_tracks
+            _validated_catalog_track_id(row.get("track_id")) not in catalog_tracks
             or int(row["genre_id"]) not in genres_by_id
         ):
             raise ValueError("A catalog genre association refers to a missing row.")
@@ -575,7 +675,7 @@ def _validate_normalized_snapshot(snapshot: LegacySnapshot) -> set[int]:
 
     for row in tables.get("library_entries", []):
         user_id = int(row["user_id"])
-        track_id = int(row["track_id"])
+        track_id = _validated_catalog_track_id(row.get("track_id"))
         if track_id not in catalog_tracks:
             raise ValueError("A library entry refers to a missing catalog track.")
         if user_id not in normalized_user_ids:
@@ -604,7 +704,7 @@ def _validate_normalized_snapshot(snapshot: LegacySnapshot) -> set[int]:
     for row in tables.get("playlist_items", []):
         playlist_id = int(row["playlist_id"])
         user_id = int(row["user_id"])
-        track_id = int(row["track_id"])
+        track_id = _validated_catalog_track_id(row.get("track_id"))
         playlist = playlists.get(playlist_id)
         if playlist is None or int(playlist["user_id"]) != user_id:
             raise ValueError("A playlist item has invalid playlist ownership.")
@@ -626,7 +726,7 @@ def _validate_normalized_snapshot(snapshot: LegacySnapshot) -> set[int]:
             raise ValueError("A Telegram source reference refers to a missing user.")
         if (
             int(row["user_id"]),
-            int(row["track_id"]),
+            _validated_catalog_track_id(row.get("track_id")),
         ) not in libraries:
             raise ValueError("A Telegram source reference has no owner-matching library entry.")
         if int(row["source_message_id"]) <= 0:
@@ -645,7 +745,7 @@ def _validate_normalized_snapshot(snapshot: LegacySnapshot) -> set[int]:
                 int(row["source_chat_id"]),
                 int(row["source_message_id"]),
             )
-        ].add(int(row["track_id"]))
+        ].add(_validated_catalog_track_id(row.get("track_id")))
     legacy_playlists = {
         int(row["id"]): int(row["user_id"])
         for row in tables.get("playlists", [])
@@ -671,7 +771,10 @@ def _validate_normalized_snapshot(snapshot: LegacySnapshot) -> set[int]:
         for row in tables.get(table_name, []):
             if int(row["user_id"]) not in normalized_user_ids:
                 raise ValueError(f"A {table_name} row refers to a missing user.")
-            if (int(row["user_id"]), int(row["track_id"])) not in libraries:
+            if (
+                int(row["user_id"]),
+                _validated_catalog_track_id(row.get("track_id")),
+            ) not in libraries:
                 raise ValueError(
                     f"A {table_name} row has no owner-matching library entry."
                 )
@@ -695,7 +798,10 @@ def _validate_normalized_snapshot(snapshot: LegacySnapshot) -> set[int]:
         if int(row["user_id"]) not in normalized_user_ids:
             raise ValueError("A personal tag association refers to a missing user.")
         owner_key = (int(row["tag_id"]), int(row["user_id"]))
-        library_key = (int(row["user_id"]), int(row["track_id"]))
+        library_key = (
+            int(row["user_id"]),
+            _validated_catalog_track_id(row.get("track_id")),
+        )
         if owner_key not in tags or library_key not in libraries:
             raise ValueError("A personal tag association has invalid ownership.")
 
@@ -703,17 +809,34 @@ def _validate_normalized_snapshot(snapshot: LegacySnapshot) -> set[int]:
         if int(row["archive_message_id"]) <= 0:
             raise ValueError("A normalized archive asset has an invalid message ID.")
         track_id = _value(row, "track_id")
-        if track_id is not None and int(track_id) not in catalog_tracks:
+        if (
+            track_id is not None
+            and _validated_catalog_track_id(track_id) not in catalog_tracks
+        ):
             raise ValueError("An archive asset refers to a missing catalog track.")
 
+    download_jobs: dict[int, dict[str, Any]] = {}
+    active_download_keys: set[tuple[int, str]] = set()
     for row in tables.get("download_jobs", []):
+        job_id = int(row["id"])
+        download_jobs[job_id] = row
         if int(row["user_id"]) not in normalized_user_ids:
             raise ValueError("A download job refers to a missing user.")
+        if not str(row.get("source_url", "")).strip():
+            raise ValueError("A download job has an empty source URL.")
+        try:
+            calculated_hash = source_hash(str(row["source_url"]))
+        except ValueError as error:
+            raise ValueError("A download job has an invalid source URL.") from error
+        stored_hash = row.get("source_hash")
+        if stored_hash is not None and str(stored_hash) != calculated_hash:
+            raise ValueError("A download job has an inconsistent source hash.")
         if row["status"] not in {
             "pending",
             "processing",
             "converting",
             "uploading",
+            "delivery_unknown",
             "completed",
             "failed",
             "cancelled",
@@ -721,9 +844,46 @@ def _validate_normalized_snapshot(snapshot: LegacySnapshot) -> set[int]:
             raise ValueError("A download job has an unsupported status.")
         if not 0 <= int(row["progress"]) <= 100 or int(row["attempt_count"]) < 0:
             raise ValueError("A download job has invalid progress or attempt count.")
+        if row["status"] in {
+            "pending",
+            "processing",
+            "converting",
+            "uploading",
+            "delivery_unknown",
+        }:
+            key = (int(row["user_id"]), calculated_hash)
+            if key in active_download_keys:
+                raise ValueError(
+                    "Download jobs contain duplicate active sources for a user."
+                )
+            active_download_keys.add(key)
         track_id = _value(row, "track_id")
-        if track_id is not None and int(track_id) not in catalog_tracks:
-            raise ValueError("A download job refers to a missing catalog track.")
+        if track_id is not None:
+            track_id = _validated_catalog_track_id(track_id)
+            if track_id not in catalog_tracks:
+                raise ValueError("A download job refers to a missing catalog track.")
+
+    for attempt in tables.get("download_delivery_attempts", []):
+        job = download_jobs.get(int(attempt["job_id"]))
+        if job is None or int(job["user_id"]) != int(attempt["user_id"]):
+            raise ValueError("A delivery attempt has invalid job ownership.")
+        if attempt["attempt_status"] not in {
+            "sending",
+            "receipt_persisted",
+            "rejected",
+            "unknown",
+            "user_confirmed",
+            "resend_authorized",
+            "registered",
+        }:
+            raise ValueError("A delivery attempt has an unsupported status.")
+        if attempt["outcome"] not in {"unknown", "confirmed", "rejected"}:
+            raise ValueError("A delivery attempt has an unsupported outcome.")
+        if (
+            attempt["outcome"] == "confirmed"
+            and _value(attempt, "telegram_message_id") is None
+        ):
+            raise ValueError("A confirmed delivery attempt has no Telegram receipt.")
 
     for row in tables.get("pending_track_submissions", []):
         if int(row["user_id"]) not in normalized_user_ids:
@@ -838,6 +998,238 @@ def _canonical_target_value(column: Any, value: Any) -> Any:
     return value
 
 
+def _backfill_legacy_track_sources(
+    connection: Connection,
+    snapshot: LegacySnapshot,
+) -> None:
+    sources: defaultdict[tuple[str, str, str], set[int]] = defaultdict(set)
+    for row in snapshot.tables.get("catalog_tracks", []):
+        source_url = row.get("source_identifier")
+        if not source_url:
+            continue
+        try:
+            identity = provider_asset_identity(
+                str(source_url),
+                str(row.get("source_provider") or ""),
+            )
+        except ProviderIdentityValidationError:
+            continue
+        if identity is not None:
+            sources[identity].add(_validated_catalog_track_id(row.get("id")))
+
+    table = Base.metadata.tables["track_sources"]
+    for identity, track_ids in sources.items():
+        existing = connection.execute(
+            select(table).where(
+                table.c.provider == identity[0],
+                table.c.resource_type == identity[1],
+                table.c.canonical_identifier == identity[2],
+            )
+        ).mappings().one_or_none()
+        track_id = next(iter(track_ids)) if len(track_ids) == 1 else None
+        mapping_status = "confirmed" if track_id is not None else "conflict"
+        if existing is not None:
+            if (
+                existing["track_id"] != track_id
+                or existing["mapping_status"] != mapping_status
+            ):
+                raise ValueError(
+                    "A legacy provider source conflicts with an existing mapping."
+                )
+            continue
+        connection.execute(
+            table.insert().values(
+                provider=identity[0],
+                resource_type=identity[1],
+                canonical_identifier=identity[2],
+                track_id=track_id,
+                mapping_status=mapping_status,
+            )
+        )
+
+
+def _backfill_catalog_identifiers(
+    connection: Connection,
+    tracks: list[dict[str, Any]],
+) -> None:
+    grouped: defaultdict[tuple[str, str], set[int]] = defaultdict(set)
+    for row in tracks:
+        track_id = _validated_catalog_track_id(row.get("id"))
+        isrc = normalize_isrc(_value(row, "isrc"))
+        mbid = normalize_musicbrainz_recording_id(
+            _value(row, "musicbrainz_recording_id")
+        )
+        if isrc is not None:
+            grouped[("isrc", isrc)].add(track_id)
+        if mbid is not None:
+            grouped[("musicbrainz_recording", mbid)].add(track_id)
+
+    conflicts = 0
+    table = CatalogTrackIdentifier.__table__
+    for (namespace, value), track_ids in grouped.items():
+        desired_track_id = next(iter(track_ids)) if len(track_ids) == 1 else None
+        desired_status = "confirmed" if desired_track_id is not None else "conflict"
+        existing = connection.execute(
+            select(table).where(
+                table.c.namespace == namespace,
+                table.c.normalized_value == value,
+            )
+        ).mappings().one_or_none()
+        verified_track_id = desired_track_id
+        verified_status = desired_status
+        if existing is None:
+            connection.execute(
+                table.insert().values(
+                    namespace=namespace,
+                    normalized_value=value,
+                    track_id=desired_track_id,
+                    status=desired_status,
+                )
+            )
+            conflicts += int(desired_status == "conflict")
+        elif (
+            existing["status"] != "confirmed"
+            or existing["track_id"] != desired_track_id
+        ):
+            conflicts += 1
+            verified_track_id = None
+            verified_status = "conflict"
+            connection.execute(
+                update(table)
+                .where(table.c.id == existing["id"])
+                .values(track_id=None, status="conflict")
+            )
+        persisted = connection.execute(
+            select(table.c.track_id, table.c.status).where(
+                table.c.namespace == namespace,
+                table.c.normalized_value == value,
+            )
+        ).one()
+        if (
+            persisted.status != verified_status
+            or persisted.track_id != verified_track_id
+        ):
+            raise RuntimeError("Recording identity backfill verification failed.")
+    if conflicts:
+        warnings.warn(
+            f"Recording identity backfill preserved {conflicts} conflicting "
+            "identifiers without merging tracks.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+
+
+def _backfill_legacy_import_identities(
+    connection: Connection,
+    source_key: str,
+) -> None:
+    target_ids = {
+        int(row[0])
+        for row in connection.execute(
+            select(LegacyImportMap.target_id).where(
+                LegacyImportMap.source_key == source_key,
+                LegacyImportMap.entity_type.in_(("track", "metadata_track")),
+            )
+        ).all()
+    }
+    if not target_ids:
+        return
+    tracks = [
+        dict(row)
+        for row in connection.execute(
+            select(CatalogTrack).where(CatalogTrack.id.in_(target_ids))
+        ).mappings()
+    ]
+    _backfill_catalog_identifiers(connection, tracks)
+
+    source_groups: defaultdict[tuple[str, str, str], set[int]] = defaultdict(set)
+    for row in tracks:
+        source_url = row.get("source_identifier")
+        if not source_url:
+            continue
+        try:
+            identity = provider_asset_identity(
+                str(source_url),
+                str(row.get("source_provider") or ""),
+            )
+        except ProviderIdentityValidationError:
+            continue
+        if identity is not None:
+            source_groups[identity].add(int(row["id"]))
+
+    source_table = Base.metadata.tables["track_sources"]
+    for identity, track_ids in source_groups.items():
+        existing = connection.execute(
+            select(source_table).where(
+                source_table.c.provider == identity[0],
+                source_table.c.resource_type == identity[1],
+                source_table.c.canonical_identifier == identity[2],
+            )
+        ).mappings().one_or_none()
+        target_id = next(iter(track_ids)) if len(track_ids) == 1 else None
+        mapping_status = "confirmed" if target_id is not None else "conflict"
+        verified_target_id = target_id
+        verified_status = mapping_status
+        if existing is None:
+            connection.execute(
+                source_table.insert().values(
+                    provider=identity[0],
+                    resource_type=identity[1],
+                    canonical_identifier=identity[2],
+                    track_id=target_id,
+                    mapping_status=mapping_status,
+                )
+            )
+        elif (
+            existing["mapping_status"] != mapping_status
+            or existing["track_id"] != target_id
+        ):
+            verified_target_id = None
+            verified_status = "conflict"
+            connection.execute(
+                update(source_table)
+                .where(source_table.c.id == existing["id"])
+                .values(track_id=None, mapping_status="conflict")
+            )
+        persisted = connection.execute(
+            select(source_table.c.track_id, source_table.c.mapping_status).where(
+                source_table.c.provider == identity[0],
+                source_table.c.resource_type == identity[1],
+                source_table.c.canonical_identifier == identity[2],
+            )
+        ).one()
+        if (
+            persisted.mapping_status != verified_status
+            or persisted.track_id != verified_target_id
+        ):
+            raise RuntimeError("Provider source backfill verification failed.")
+
+
+def _normalized_download_state(
+    source_row: dict[str, Any],
+    snapshot: LegacySnapshot,
+) -> tuple[str, str | None]:
+    status = str(source_row["status"])
+    if status != "uploading":
+        return status, None
+    attempts = [
+        row
+        for row in snapshot.tables.get("download_delivery_attempts", [])
+        if int(row["job_id"]) == int(source_row["id"])
+    ]
+    latest = max(attempts, key=lambda row: int(row["attempt_number"]), default=None)
+    if latest is None:
+        return "delivery_unknown", None
+    attempt_status = str(latest["attempt_status"])
+    if attempt_status == "receipt_persisted":
+        return "uploading", None
+    if attempt_status == "registered":
+        return "completed", None
+    if attempt_status == "rejected":
+        return "failed", None
+    return "delivery_unknown", "unknown"
+
+
 def _copy_normalized_snapshot(
     connection: Connection,
     snapshot: LegacySnapshot,
@@ -880,6 +1272,50 @@ def _copy_normalized_snapshot(
                 name: _coerce_target_value(table.c[name], source_row[name])
                 for name in import_column_names
             }
+            if table_name == "catalog_track_identifiers":
+                existing_identifier = connection.execute(
+                    select(table)
+                    .where(
+                        table.c.namespace == values["namespace"],
+                        table.c.normalized_value == values["normalized_value"],
+                    )
+                ).mappings().one_or_none()
+                if existing_identifier is not None:
+                    if (
+                        existing_identifier["status"] != values["status"]
+                        or existing_identifier["track_id"] != values["track_id"]
+                    ):
+                        connection.execute(
+                            update(table)
+                            .where(table.c.id == existing_identifier["id"])
+                            .values(track_id=None, status="conflict")
+                        )
+                    continue
+            if table_name == "download_jobs":
+                values.setdefault(
+                    "source_hash",
+                    source_hash(str(source_row["source_url"])),
+                )
+                values["status"], _ = _normalized_download_state(
+                    source_row,
+                    snapshot,
+                )
+            elif table_name == "download_delivery_attempts":
+                source_job = next(
+                    (
+                        row
+                        for row in snapshot.tables.get("download_jobs", [])
+                        if int(row["id"]) == int(source_row["job_id"])
+                    ),
+                    None,
+                )
+                if (
+                    source_job is not None
+                    and source_job["status"] == "uploading"
+                    and source_row["attempt_status"] == "sending"
+                ):
+                    values["attempt_status"] = "unknown"
+                    values["outcome"] = "unknown"
             conditions = [
                 column == values[column.name] for column in primary_key_columns
             ]
@@ -905,13 +1341,136 @@ def _copy_normalized_snapshot(
             imported += 1
         counts[table_name] = imported
 
+        if table_name == "catalog_tracks" and "track_sources" not in snapshot.tables:
+            _backfill_legacy_track_sources(connection, snapshot)
+
         if table_name == "users":
             for user_id in sorted(user_ids):
                 _ensure_user(connection, user_id)
 
+    if "catalog_tracks" in snapshot.tables:
+        _backfill_catalog_identifiers(
+            connection,
+            snapshot.tables.get("catalog_tracks", []),
+        )
+
     for user_id in sorted(user_ids):
         _ensure_user(connection, user_id)
     return counts
+
+
+def _verify_snapshot_catalog_identifiers(
+    connection: Connection,
+    snapshot: LegacySnapshot,
+) -> int:
+    legacy_track_ids = _snapshot_catalog_identifier_claims(snapshot)
+    source_identifiers: dict[
+        tuple[str, str],
+        tuple[dict[str, Any], int | None],
+    ] = {}
+    normalizers = {
+        "isrc": normalize_isrc,
+        "musicbrainz_recording": normalize_musicbrainz_recording_id,
+    }
+    for row in snapshot.tables.get("catalog_track_identifiers", []):
+        namespace = str(row["namespace"])
+        value = str(row["normalized_value"])
+        normalizer = normalizers.get(namespace)
+        if normalizer is None or normalizer(value) != value:
+            raise RuntimeError(
+                "Migration verification found an invalid source recording identifier."
+            )
+        key = (namespace, value)
+        if key in source_identifiers:
+            raise RuntimeError(
+                "Migration verification found duplicate source recording identifiers."
+            )
+
+        status = row["status"]
+        if status == "confirmed":
+            source_track_id = _validated_catalog_track_id(
+                row.get("track_id")
+            )
+        elif status == "conflict":
+            if row.get("track_id") is not None:
+                raise RuntimeError(
+                    "Migration verification found a conflicting identifier "
+                    "with a Track assignment."
+                )
+            source_track_id = None
+        else:
+            raise RuntimeError(
+                "Migration verification found an invalid source identifier status."
+            )
+        source_identifiers[key] = (row, source_track_id)
+
+    expected_keys = set(legacy_track_ids) | set(source_identifiers)
+    table = CatalogTrackIdentifier.__table__
+    for key in expected_keys:
+        target = connection.execute(
+            select(table).where(
+                table.c.namespace == key[0],
+                table.c.normalized_value == key[1],
+            )
+        ).mappings().one_or_none()
+        if target is None:
+            raise RuntimeError(
+                "Migration verification found a missing catalog recording identifier."
+            )
+
+        source_entry = source_identifiers.get(key)
+        source = source_entry[0] if source_entry is not None else None
+        source_track_id = source_entry[1] if source_entry is not None else None
+        track_ids = legacy_track_ids.get(key, set())
+        if (
+            source is not None
+            and source["status"] == "conflict"
+            and len(track_ids) < 2
+        ):
+            raise RuntimeError(
+                "Migration verification found a source conflict without "
+                "multiple Track claims."
+            )
+        if (
+            source is not None
+            and source["status"] == "confirmed"
+            and len(track_ids) > 1
+        ):
+            raise RuntimeError(
+                "Migration verification found a confirmed identifier with "
+                "multiple Track claims."
+            )
+        must_be_conflict = (
+            len(track_ids) > 1
+            or (
+                source is not None
+                and source["status"] == "confirmed"
+                and bool(track_ids)
+                and source_track_id not in track_ids
+            )
+        )
+        if must_be_conflict:
+            if target["status"] != "conflict" or target["track_id"] is not None:
+                raise RuntimeError(
+                    "Migration verification found an unresolved catalog "
+                    "identifier conflict."
+                )
+            continue
+
+        expected_track_id = (
+            source_track_id
+            if source is not None and source["status"] == "confirmed"
+            else next(iter(track_ids), None)
+        )
+        if (
+            target["status"] != "confirmed"
+            or target["track_id"] != expected_track_id
+        ):
+            raise RuntimeError(
+                "Migration verification found an incorrect catalog recording "
+                "identifier mapping."
+            )
+    return len(expected_keys)
 
 
 def _synchronize_postgresql_sequences(connection: Connection) -> None:
@@ -941,6 +1500,16 @@ def _verify_normalized_snapshot(
 ) -> dict[str, int]:
     counts: dict[str, int] = {}
     for table_name in NORMALIZED_IMPORT_ORDER:
+        if table_name == "catalog_track_identifiers":
+            if (
+                table_name in snapshot.tables
+                or "catalog_tracks" in snapshot.tables
+            ):
+                counts[table_name] = _verify_snapshot_catalog_identifiers(
+                    connection,
+                    snapshot,
+                )
+            continue
         if table_name not in snapshot.tables:
             continue
         target_table_name = SOURCE_TARGET_TABLES.get(table_name, table_name)
@@ -954,6 +1523,31 @@ def _verify_normalized_snapshot(
                 name: _coerce_target_value(table.c[name], source_row[name])
                 for name in import_column_names
             }
+            if table_name == "download_jobs":
+                values.setdefault(
+                    "source_hash",
+                    source_hash(str(source_row["source_url"])),
+                )
+                values["status"], _ = _normalized_download_state(
+                    source_row,
+                    snapshot,
+                )
+            elif table_name == "download_delivery_attempts":
+                source_job = next(
+                    (
+                        row
+                        for row in snapshot.tables.get("download_jobs", [])
+                        if int(row["id"]) == int(source_row["job_id"])
+                    ),
+                    None,
+                )
+                if (
+                    source_job is not None
+                    and source_job["status"] == "uploading"
+                    and source_row["attempt_status"] == "sending"
+                ):
+                    values["attempt_status"] = "unknown"
+                    values["outcome"] = "unknown"
             conditions = [
                 column == values[column.name] for column in primary_key_columns
             ]
@@ -1794,6 +2388,7 @@ def _import_snapshot(
             tables.get("telegram_archive_assets", []),
         )
     )
+    _backfill_legacy_import_identities(connection, source_key)
     return dict(counts)
 
 

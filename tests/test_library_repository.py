@@ -5,7 +5,9 @@ from pathlib import Path
 from sqlalchemy import select
 
 from archive import PersonalMusicArchive, TelegramMessageReference, TrackMetadata
-from app.database.models import CatalogTrack
+from app.database.library_repository import TrackIdentityConflictError
+from app.database.source_identity import ProviderIdentityValidationError
+from app.database.models import CatalogTrack, CatalogTrackIdentifier, TrackSource
 from database import Database
 
 
@@ -166,6 +168,159 @@ class LibraryRepositoryTests(unittest.TestCase):
             ).one()
         self.assertEqual(source_provider, "youtube_music")
         self.assertEqual(source_identifier, provider_url)
+
+
+    def test_metadata_only_youtube_source_is_reused_by_download_resolution(self) -> None:
+        source_url = "https://music.youtube.com/watch?v=abc123DEF_-"
+        track_id = self.repository.create_metadata_only_track(
+            42,
+            "Source track",
+            "Artist",
+            provider_url=source_url,
+            source_provider="youtube_music",
+            source_identifier="abc123DEF_-",
+        )
+
+        resolved_id = self.repository.resolve_download_track(
+            source_url,
+            title="Extracted title",
+            performer="Different extractor artist",
+        )
+
+        self.assertEqual(resolved_id, track_id)
+        self.assertEqual(
+            len(self.repository.list_library(42, limit=20)),
+            1,
+        )
+
+    def test_metadata_only_mismatch_fails_before_persisting_identity(self) -> None:
+        with self.assertRaises(ProviderIdentityValidationError):
+            self.repository.create_metadata_only_track(
+                42,
+                "Mismatched source",
+                provider_url="https://music.youtube.com/watch?v=abc123DEF_-",
+                source_provider="youtube_music",
+                source_identifier="xyz123DEF_-",
+            )
+
+        with self.repository.engine.connect() as connection:
+            self.assertEqual(
+                connection.execute(select(CatalogTrack.id)).all(),
+                [],
+            )
+            self.assertEqual(
+                connection.execute(select(TrackSource.id)).all(),
+                [],
+            )
+
+    def test_download_youtube_mismatch_fails_before_persisting_identity(self) -> None:
+        with self.assertRaises(ProviderIdentityValidationError):
+            self.repository.resolve_download_track(
+                "https://youtube.com/watch?v=abc123DEF_-",
+                title="Mismatched source",
+                source_provider="youtube",
+                source_identifier="xyz123DEF_-",
+            )
+
+        with self.repository.engine.connect() as connection:
+            self.assertEqual(
+                connection.execute(select(CatalogTrack.id)).all(),
+                [],
+            )
+            self.assertEqual(
+                connection.execute(select(TrackSource.id)).all(),
+                [],
+            )
+
+    def test_conflicting_recording_identity_is_rejected_without_remapping_source(self) -> None:
+        source_url = "https://music.youtube.com/watch?v=abc123DEF_-"
+        first_id = self.repository.create_metadata_only_track(
+            42,
+            "First title",
+            musicbrainz_recording_id="11111111-1111-4111-8111-111111111111",
+            provider_url=source_url,
+            source_provider="youtube_music",
+        )
+        with self.assertRaises(TrackIdentityConflictError):
+            self.repository.create_metadata_only_track(
+                42,
+                "Second title",
+                musicbrainz_recording_id="22222222-2222-4222-8222-222222222222",
+                provider_url=source_url,
+                source_provider="youtube_music",
+            )
+        with self.repository.engine.connect() as connection:
+            source = connection.execute(
+                select(TrackSource).where(
+                    TrackSource.provider == "youtube",
+                    TrackSource.canonical_identifier == "abc123DEF_-",
+                )
+            ).mappings().one()
+        self.assertEqual(source["mapping_status"], "confirmed")
+        self.assertEqual(source["track_id"], first_id)
+
+    def test_conflicting_isrc_and_musicbrainz_ids_are_rejected(self) -> None:
+        first_id = self.repository.resolve_download_track(
+            "https://youtube.com/watch?v=abc123DEF_-",
+            title="First recording",
+            isrc="USAAA2300001",
+            musicbrainz_recording_id="11111111-1111-4111-8111-111111111111",
+        )
+        with self.assertRaises(TrackIdentityConflictError):
+            self.repository.resolve_download_track(
+                "https://youtube.com/watch?v=xyz123DEF_-",
+                title="Second recording",
+                isrc="USAAA2300001",
+                musicbrainz_recording_id="22222222-2222-4222-8222-222222222222",
+            )
+        with self.repository.engine.connect() as connection:
+            identifiers = connection.execute(
+                select(CatalogTrackIdentifier).where(
+                    CatalogTrackIdentifier.track_id == first_id
+                )
+            ).mappings().all()
+        self.assertEqual(
+            {(row["namespace"], row["normalized_value"]) for row in identifiers},
+            {
+                ("isrc", "USAAA2300001"),
+                ("musicbrainz_recording", "11111111-1111-4111-8111-111111111111"),
+            },
+        )
+
+    def test_similar_titles_from_different_sources_are_not_merged(self) -> None:
+        first_id = self.repository.resolve_download_track(
+            "https://youtube.com/watch?v=abc123DEF_-",
+            title="Same title",
+            performer="Same artist",
+        )
+        second_id = self.repository.resolve_download_track(
+            "https://youtube.com/watch?v=xyz123DEF_-",
+            title="Same title",
+            performer="Same artist",
+        )
+
+        self.assertNotEqual(first_id, second_id)
+
+    def test_recording_identifiers_pointing_to_different_tracks_raise_conflict(self) -> None:
+        isrc_track = self.repository.resolve_download_track(
+            "https://youtube.com/watch?v=abc123DEF_-",
+            title="Track one",
+            isrc="USAAA2300001",
+        )
+        mbid_track = self.repository.resolve_download_track(
+            "https://youtube.com/watch?v=xyz123DEF_-",
+            title="Track two",
+            musicbrainz_recording_id="11111111-1111-4111-8111-111111111111",
+        )
+        self.assertNotEqual(isrc_track, mbid_track)
+
+        with self.assertRaises(TrackIdentityConflictError):
+            self.repository.resolve_download_track(
+                "https://youtube.com/watch?v=another1234",
+                title="Conflict",
+                isrc="USAAA2300001",
+                musicbrainz_recording_id="11111111-1111-4111-8111-111111111111",
+            )
 
 
 if __name__ == "__main__":
